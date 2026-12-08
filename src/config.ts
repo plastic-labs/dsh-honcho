@@ -146,7 +146,7 @@ export function loadConfig(
   const cfg = resolveConfig(file, { host, env, defaults: { workspace: HOST_DEFAULT } });
   const block = (file.hosts as Record<string, Record<string, unknown>> | undefined)?.[host];
   const baseUrl = stripVersion(cfg.baseUrl);
-  const picked = pickCredential(file, { host, baseUrl, env });
+  const picked = pickCredential(file, { host, baseUrl, env, legacy: dshHonchoReader });
   // A key carried over from 0.1.x may be a `${VAR}` reference, resolved per read.
   const credential = picked?.source === "apiKey" ? { ...picked, token: expandEnvRefs(picked.token, env) } : picked;
   return {
@@ -260,6 +260,8 @@ export async function refreshCredential(config: ResolvedConfig): Promise<Credent
     host: config.host,
     baseUrl: config.baseUrl,
     env: config.env,
+    // An unmigrated block must be read the way 0.1.4 read it, as `loadConfig` does.
+    legacy: dshHonchoReader,
   });
   if (!cred) return null;
   const token = cred.source === "apiKey" ? expandEnvRefs(cred.token, config.env) : cred.token;

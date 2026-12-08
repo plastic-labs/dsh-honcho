@@ -12,6 +12,7 @@
 
 import { defineTool, type ToolDefinition, type ToolRunContext } from "@deepseek-ai/dsh-tools";
 import { describeError } from "./errors.js";
+import { sanitizeScope } from "./git.js";
 import { REASONING_LEVELS, type ChatOptions, type ReasoningLevel } from "./honcho.js";
 import { escapeFence } from "./memory.js";
 
@@ -48,11 +49,15 @@ function currentSession(exec: ToolRunContext | undefined): { dshSessionId: strin
   return session?.id ? { dshSessionId: session.id, cwd: session.header?.cwd } : undefined;
 }
 
-/** One scope name or several, blanks dropped; undefined when none remain. */
+/**
+ * One scope name or several, cleaned up the way sessions join them (so `My Repo`
+ * matches the `my-repo` scope); blanks dropped; undefined when none remain.
+ */
 export function parseScope(value: unknown): string | string[] | undefined {
   const names = (Array.isArray(value) ? value : [value])
     .filter((v): v is string => typeof v === "string" && v.trim() !== "")
-    .map((v) => v.trim());
+    .map((v) => sanitizeScope(v.trim()))
+    .filter((v) => /[a-z0-9]/.test(v));
   if (names.length === 0) return undefined;
   return names.length === 1 ? names[0] : names;
 }

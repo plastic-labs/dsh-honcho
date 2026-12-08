@@ -8,7 +8,8 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { apiKeyRefMove, apiKeyRefNotice, loadConfig, saveApiKeyRef } from "../src/config.ts";
+import { apiKeyRefMove, apiKeyRefNotice, loadConfig, refreshCredential, saveApiKeyRef } from "../src/config.ts";
+import { createCommand } from "../src/commands.ts";
 
 const SAVED_ENV = { ...process.env };
 let dir: string;
@@ -95,3 +96,32 @@ describe("apiKeyRef", () => {
     expect(apiKeyRefNotice(loadConfig(), "not a var")).toBeNull();
   });
 });
+
+// Review on #27: every core call on an unmigrated block must use 0.1.4's reader.
+describe("unmigrated block reads like 0.1.4 everywhere", () => {
+  const FILE = { apiKey: "top-level-key", hosts: { dsh: { apiKey: "block-key" } } };
+
+  test("refreshCredential keeps the key loadConfig resolved", async () => {
+    write(FILE);
+    const config = loadConfig();
+    expect(config.apiKey).toBe("top-level-key");
+    await refreshCredential(config);
+    expect(config.apiKey).toBe("top-level-key");
+  });
+
+  test("/honcho peer writes the 0.1.4 view, not v01Reader's", async () => {
+    write(FILE);
+    const config = loadConfig();
+    const cmd = createCommand(config, {
+      capture: () => undefined, sessionOf: () => ({}), scopesFor: () => [],
+      lastCardAt: () => undefined, lastCardError: () => undefined,
+      telemetry: () => ({}) as any, log: (() => {}) as any,
+    });
+    const res: any = await cmd.handler({ agent: null, rawInput: "peer alice" });
+    expect(res.kind).toBe("success");
+    const block = read().hosts.dsh;
+    expect(block.peerName).toBe("alice");
+    expect(block.apiKey).toBe("top-level-key");
+  });
+});
+

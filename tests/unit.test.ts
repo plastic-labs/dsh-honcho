@@ -364,6 +364,8 @@ describe("honcho_chat arguments", () => {
     ["scope and a level: no session", { query: "q", scope: "my-repo", reasoning_level: "low" },
       { scope: "my-repo", workspace: false, reasoningLevel: "low" }],
     ["workspace: no session", { query: "q", workspace: true }, { workspace: true }],
+    ["a scope the model writes loosely is cleaned up like the session's", { query: "q", scope: [" My Repo ", "Laptop.Local", "  "] },
+      { scope: ["my-repo", "laptop-local"], workspace: false }],
   ])("%s", async (_name, args, expected) => {
     const calls: unknown[] = [];
     const gateway = {

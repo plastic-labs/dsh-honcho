@@ -79,9 +79,20 @@ interface Clients {
  *   version, current model), read fresh before every batch: the model changes
  *   mid-session and the first requests are made before any model has answered.
  */
+/** Shown once when the key can't add sessions to scopes. */
+export const SCOPES_DENIED_NOTICE =
+  "This Honcho key can't add sessions to scopes (that needs a workspace-level key), so sessions are saved without their repo and host scopes.";
+
+/** Honcho refuses `scopes` from a key that isn't workspace-level (401 "Scope membership requires a workspace-level key"). */
+export function isScopeDenied(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  const message = error instanceof Error ? error.message : String(error);
+  return (status === 401 || status === 403) && /scope membership/i.test(message);
+}
+
 export function createGateway(
   config: ResolvedConfig,
-  deps: { cursorFile: string; telemetry?: () => TelemetryOverrides },
+  deps: { cursorFile: string; telemetry?: () => TelemetryOverrides; warn?: (message: string) => void },
 ): Gateway {
   const telemetry = deps.telemetry ?? (() => ({}));
 
@@ -126,6 +137,8 @@ export function createGateway(
   let userPeer: Promise<Peer> | undefined;
   let dialecticUser: Promise<Peer> | undefined;
   const sessions = new Map<string, Promise<Session>>();
+  /** The key can't add sessions to scopes (it isn't workspace-level): later sessions skip them. */
+  let scopesDenied = false;
 
   const reset = (): void => {
     clients = undefined;
@@ -159,15 +172,27 @@ export function createGateway(
       if (existing) return existing;
       const created = withClients(async ({ main }) => {
         const scoped = isScoped(dshSessionId, deps.cursorFile);
-        const scopes = scoped ? [] : sessionScopes(cwd);
+        const scopes = scoped || scopesDenied ? [] : sessionScopes(cwd);
+        const peers = [config.peerName, config.aiPeer];
         // One request: creates the session (or gets it on resume) with both
         // peers on Honcho's default observation, and the scopes the first time.
-        const session = await main.session(sessionName(dshSessionId), {
-          peers: [config.peerName, config.aiPeer],
-          ...(scopes.length ? { scopes } : {}),
-        });
-        if (!scoped) markScoped(dshSessionId, deps.cursorFile);
-        return session;
+        try {
+          const session = await main.session(sessionName(dshSessionId), {
+            peers,
+            ...(scopes.length ? { scopes } : {}),
+          });
+          if (!scoped && !scopesDenied) markScoped(dshSessionId, deps.cursorFile);
+          return session;
+        } catch (e) {
+          // Only a workspace-level key may add a session to scopes; save it without them,
+          // and leave it unmarked so a later workspace-level key can still scope it.
+          if (!scopes.length || !isScopeDenied(e)) throw e;
+          if (!scopesDenied) {
+            scopesDenied = true;
+            deps.warn?.(SCOPES_DENIED_NOTICE);
+          }
+          return main.session(sessionName(dshSessionId), { peers });
+        }
       });
       sessions.set(dshSessionId, created);
       created.catch(() => {

@@ -92,8 +92,16 @@ const MEMORY_CONTEXT_NAME = "honcho:memory";
 /** How long a session's first request may wait for the peer card. */
 const FIRST_TURN_BUDGET_MS = 5_000;
 
+/** What the plugin can register a prompt context through. */
+interface ContextRegistry {
+  context(context: { name: string; order: number; text: string; interpolate?: boolean }): () => void;
+}
+
 interface AgentLike {
   session?: { id?: string; header?: SessionHeaderLike };
+  /** Agent-scoped context: what is registered through it reaches this agent alone
+   *  and unwinds when the agent is disposed. */
+  ctx?: { systemPrompt?: ContextRegistry };
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -195,7 +203,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (model && session.id) models.set(session.id, model);
   });
 
-  const honcho = createGateway(resolved, { cursorFile, telemetry: telemetryFor });
+  const honcho = createGateway(resolved, { cursorFile, telemetry: telemetryFor, warn: log });
 
   // ── capture ──────────────────────────────────────────────────────────────
 
@@ -247,16 +255,29 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.systemPrompt.section({ name: "honcho:directives", order: DIRECTIVES_ORDER, text: DIRECTIVES });
 
-  let disposeMemory: (() => void) | undefined;
+  // One DSH process can run several agents (`ctx.agents.roots()`), and subagents
+  // run in the same process. So the memory block is registered per agent,
+  // through `agent.ctx`, where it reaches that agent alone and unwinds with it.
+  // dsh session id → that agent's dispose handle, and the agent itself.
+  const blocks = new Map<string, () => void>();
+  const agents = new Map<string, AgentLike>();
+  /** Agents with a registered block, by the scope key dsh assembles their prompt under. */
+  const blockScopes = new WeakSet<object>();
+  /** Without `agent.ctx` (an older dsh), the block falls back to one global registration. */
+  let globalOwner: string | undefined;
   let suppressed = false;
 
   // A composition can drop every runtime context — `suppressRuntimeContext()`
   // scope-wide, or `includeRuntimeContext: false` on the system-prompt plugin.
   // Either way the peer card silently stops reaching the model after turn 1,
-  // so watch an actual assembly rather than trusting the registration.
-  ctx.on("system-prompt/assemble", async (_assembly, _context, next) => {
+  // so watch an actual assembly for an agent that has a block, rather than
+  // trusting the registration. dsh assembles an agent's prompt with the agent
+  // as its scope key; an assembly for any other scope is not checked.
+  ctx.on("system-prompt/assemble", async (_assembly, context, next) => {
     const result = await next();
-    if (disposeMemory) {
+    const scope = (context as { scope?: object } | undefined)?.scope;
+    const watched = scope ? blockScopes.has(scope) : globalOwner !== undefined;
+    if (watched) {
       const present = result.contexts.some((c) => c.name === MEMORY_CONTEXT_NAME);
       if (!present && !suppressed) {
         suppressed = true;
@@ -266,6 +287,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
     return result;
+  });
+
+  // Forget an agent's block when dsh disposes the agent (its `agent.ctx`
+  // registration unwinds on its own).
+  ctx.on("agent/disposed" as any, (payload: { agent?: AgentLike }) => {
+    const id = payload?.agent?.session?.id;
+    if (!id) return;
+    blocks.delete(id);
+    agents.delete(id);
+    if (globalOwner === id) globalOwner = undefined;
   });
 
   /** Per dsh session: what the memory block is built from, and the dialectic's state. */
@@ -284,17 +315,33 @@ export function apply(ctx: Context, config: Config = {}): void {
     return m;
   };
 
-  /** Render the block from what is already fetched and register it. No Honcho call. */
-  function register(m: SessionMemory): string | null {
+  /**
+   * Render one session's block from what is already fetched and register it for
+   * that session's agent alone. No Honcho call.
+   */
+  function register(id: string, m: SessionMemory): string | null {
     const text = renderSessionStart(resolved.peerName, m.card, m.scopes, m.dialectic);
     if (!text) return null;
+    const agent = agents.get(id);
+    const scoped = agent?.ctx?.systemPrompt;
     // Dispose BEFORE registering: dsh rejects a duplicate context name within a
     // layer. Registered text reaches every later request, including after
     // compaction, without another fetch. `interpolate: false`: memory may
     // contain `{{…}}` (a GitHub Actions expression), which dsh would otherwise
     // try to resolve as a prompt variable.
-    disposeMemory?.();
-    disposeMemory = ctx.systemPrompt.context({ name: MEMORY_CONTEXT_NAME, order: MEMORY_ORDER, text, interpolate: false });
+    const entry = { name: MEMORY_CONTEXT_NAME, order: MEMORY_ORDER, text, interpolate: false };
+    blocks.get(id)?.();
+    blocks.delete(id);
+    if (scoped && agent) {
+      blocks.set(id, scoped.context(entry));
+      blockScopes.add(agent as object);
+    } else {
+      // No agent-scoped registry: one global block, the most recent session's.
+      if (globalOwner) blocks.get(globalOwner)?.();
+      if (globalOwner) blocks.delete(globalOwner);
+      blocks.set(id, ctx.systemPrompt.context(entry));
+      globalOwner = id;
+    }
     return text;
   }
 
@@ -325,7 +372,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       .then((answer) => {
         if (!answer) return;
         m.dialectic = answer;
-        if (memories.get(turnSession ?? "") === m) register(m);
+        // Only this session's block changes; other chats keep theirs.
+        if (blocks.has(id)) register(id, m);
         log(`dialectic: ${answer.length} chars`);
       })
       .catch((e: unknown) => log(`dialectic failed: ${describeError(e)}`))
@@ -346,6 +394,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const id = session?.id;
       if (id === undefined || isSubagent(session?.header)) return next();
       turnSession = id;
+      agents.set(id, payload.agent);
       const cwd = session?.header?.cwd;
       const m = memoryOf(id, cwd);
       m.steps += 1;
@@ -353,14 +402,20 @@ export function apply(ctx: Context, config: Config = {}): void {
       const first = !started.has(id);
       if (!first) return next();
       started.add(id);
-      // A resumed session already carries its session-start block in its history.
-      if (readCursor(id, cursorFile) > 0) return next();
+      // A resumed session already carries its session-start block in its history,
+      // so it doesn't wait; it still gets its own block, never another chat's,
+      // from what this process knows, and again once its card arrives.
+      if (readCursor(id, cursorFile) > 0) {
+        register(id, m);
+        void fetchCard(m).then(() => register(id, m));
+        return next();
+      }
 
       // The one awaited wait a session makes before its first request: the peer
       // card and the first dialectic, together, bounded. Later dialectics are
       // never awaited.
       await withTimeout(Promise.all([fetchCard(m), dialectic ?? Promise.resolve()]), FIRST_TURN_BUDGET_MS);
-      const text = register(m);
+      const text = register(id, m);
       log(`session start: peer card ${m.card?.length ?? 0} items, dialectic ${m.dialectic ? "y" : "n"}, scopes ${m.scopes.join(", ")}`);
       const decision = await next();
 
@@ -390,7 +445,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   // ── teardown ─────────────────────────────────────────────────────────────
 
   ctx.effect(() => () => {
-    disposeMemory?.();
+    for (const dispose of blocks.values()) dispose();
+    blocks.clear();
   });
 
   log(`ready — workspace ${resolved.workspace}, peer ${resolved.peerName}, ai peer ${resolved.aiPeer}`);

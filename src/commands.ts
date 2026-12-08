@@ -10,6 +10,7 @@ import type { CommandResult } from "@deepseek-ai/dsh-commands/types";
 import { isCloud, pollForToken, readConfigFile, saveGrant, saveHost, suggestPeerName } from "@honcho-ai/harness-plugin-core";
 
 import { describeAuth, refreshCredential, requestDevice, sessionName, sessionUrl, type ResolvedConfig } from "./config.js";
+import { dshHonchoReader } from "./legacy.js";
 import { describeError } from "./errors.js";
 import { hostHeaderValue, pluginHeaderValue, type TelemetryIdentity } from "./telemetry.js";
 import type { Capture } from "./capture.js";
@@ -104,7 +105,7 @@ export function createCommand(config: ResolvedConfig, deps: CommandDeps): Comman
     }
     if (!/^[A-Za-z0-9_-]+$/.test(name)) return fail("A peer name may only contain letters, numbers, `_` and `-`.");
     try {
-      await saveHost(config.path, config.host, { peerName: name });
+      await saveHost(config.path, config.host, { peerName: name }, dshHonchoReader);
     } catch (e) {
       return fail(`Could not save: ${describeError(e)}`);
     }
