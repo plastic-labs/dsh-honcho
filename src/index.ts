@@ -33,7 +33,15 @@ declare module "@deepseek-ai/dsh-llm" {
     honcho: { kind: "honcho" } & ContextFormed;
   }
 }
-import { dataDir, loadConfig, migrateConfig, type ResolvedConfig } from "./config.js";
+import {
+  apiKeyRefMove,
+  apiKeyRefNotice,
+  dataDir,
+  loadConfig,
+  migrateConfig,
+  saveApiKeyRef,
+  type ResolvedConfig,
+} from "./config.js";
 import { BACKGROUND_DIALECTIC, createGateway } from "./honcho.js";
 import { hostVersion, modelFromSessionEvent, telemetryIdentity } from "./telemetry.js";
 import { createCapture, isSubagent, readCursor, type Capture, type SessionHeaderLike } from "./capture.js";
@@ -57,11 +65,15 @@ export interface Config {
   configPath?: string;
   /** Host key inside config.json. Change for a credential-isolated profile. */
   host?: string;
+  /** 0.1.4's name of the env var holding the API key. A custom name is moved
+   *  into `hosts.<host>.apiKey` as `${VAR}` once, then no longer read. */
+  apiKeyRef?: string;
 }
 
 export const Config: Schema<Config> = Schema.object({
   configPath: Schema.string(),
   host: Schema.string().default("dsh"),
+  apiKeyRef: Schema.string(),
 });
 
 /** Section/context sort orders. dsh gained `getSectionOrder`/`getContextOrder`
@@ -106,7 +118,23 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Settings an older version left at the top level, under old names, or that
   // are no longer read: fixed in this host's block only. `loadConfig` already
   // read the file as this leaves it, so nothing waits on the write.
-  void migrateConfig(resolved)
+  // 0.1.4's `apiKeyRef`: a custom env var name moves into the block once, as a
+  // `${VAR}` reference. The key is in effect for this run before the write lands.
+  const keyMove = apiKeyRefMove(resolved, config.apiKeyRef);
+  const keyMoved = keyMove
+    ? saveApiKeyRef(resolved, keyMove).then(() =>
+        log(
+          `moved apiKeyRef "${keyMove.ref}" → hosts.${resolved.host}.apiKey as ${keyMove.reference} in ${resolved.path}; ` +
+            "apiKeyRef is no longer read, so you can remove it from the plugin config.",
+        ),
+      )
+    : Promise.resolve();
+  if (!keyMove) {
+    const notice = apiKeyRefNotice(resolved, config.apiKeyRef);
+    if (notice) log(notice);
+  }
+  void keyMoved
+    .then(() => migrateConfig(resolved))
     .then((changed) => {
       if (changed.length) log(`moved settings into hosts.${resolved.host} of ${resolved.path}: ${changed.join(", ")}`);
     })

@@ -6,6 +6,7 @@
 Each dsh session is its own Honcho session, scoped to its repo and host. The peer card is fetched once, at session start; the per-turn and refresh `session.context()` calls are gone. The background dialectic is unchanged: the same question at `low`, on the first step and every fifth, its answer added to the memory block.
 Long messages are split, not truncated, and tool summaries are gone. `honcho_remember` is removed. `honcho_chat` asks the same question as before by default (the user's own view, in this session); it also takes `scope`, `workspace` and `reasoning_level`.
 The upgrade keeps the key, server, workspace and peer 0.1.4 used, with a reader that matches how 0.1.4 read the file (a `${VAR}` key stays a reference). `HONCHO_CONFIG_DIR` is still read for this release, with a deprecation note; use `HONCHO_CONFIG_PATH`.
+0.1.4's plugin-config `apiKeyRef`, when it names a variable other than `HONCHO_API_KEY`, is moved once into `hosts.dsh.apiKey` as a `${VAR}` reference (the secret is never written) and logged; on the upgrade start it replaces the file's key, as that variable won over the file in 0.1.4. After that `apiKeyRef` is not read.
 A rejected request names each rejected field instead of just `HTTP 422` (#26).
 
 **Fixed.** The built-in redaction let most common secret formats reach Honcho verbatim: 13 of 16 tested

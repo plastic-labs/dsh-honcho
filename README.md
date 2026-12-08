@@ -95,6 +95,8 @@ while they remain.
 
 The plugin's own `cordis.yml` row carries plumbing only: `configPath` and `host`. Set `host` to run a
 credential-isolated profile (`"dsh_work"`) against the same install.
+An `apiKeyRef` left over from 0.1.x that names a variable other than `HONCHO_API_KEY` is moved once into
+`hosts.dsh.apiKey` as `"${VAR}"`, which is expanded when read; after that `apiKeyRef` is ignored and can be removed.
 
 ### Sharing memory with other integrations
 

@@ -20,6 +20,7 @@ import {
   readConfigFile,
   requestDeviceCode,
   resolveConfig,
+  saveHost,
   type Credential,
   type DeviceCode,
   type Env,
@@ -184,6 +185,68 @@ function migratedView(file: Record<string, any>, host: string): Record<string, a
  */
 export function migrateConfig(config: Pick<ResolvedConfig, "path" | "host">): Promise<string[]> {
   return migrateHost(config.path, config.host, DEAD_HOST_KEYS, dshHonchoReader);
+}
+
+/**
+ * 0.1.4's plugin-config `apiKeyRef` named the env var holding the API key
+ * (default `HONCHO_API_KEY`), and that var beat the key in the file. 0.2.0
+ * moves a custom name into `hosts.<host>.apiKey` once, as a `${VAR}` reference
+ * so the secret is never written, and doesn't read `apiKeyRef` again.
+ */
+export interface ApiKeyRefMove {
+  /** The env var `apiKeyRef` named. */
+  ref: string;
+  /** What `hosts.<host>.apiKey` gets: `${ref}`. */
+  reference: string;
+}
+
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function blockOf(config: Pick<ResolvedConfig, "env" | "host">): Record<string, unknown> {
+  const file = readConfigFile(config.env);
+  const hosts = file.hosts;
+  const block = hosts && typeof hosts === "object" ? (hosts as Record<string, unknown>)[config.host] : undefined;
+  return block && typeof block === "object" && !Array.isArray(block) ? (block as Record<string, unknown>) : {};
+}
+
+/** A custom `apiKeyRef` to name an env var other than `HONCHO_API_KEY`, else undefined. */
+function customRef(apiKeyRef: string | undefined): string | undefined {
+  const name = apiKeyRef?.trim();
+  return name && name !== "HONCHO_API_KEY" && ENV_NAME.test(name) ? name : undefined;
+}
+
+/**
+ * The move to make this start, or null. Needs `apiKeyRef`'s var to be set and
+ * `HONCHO_API_KEY` unset (which beat it in 0.1.4). On the upgrade start (the
+ * block has no `schemaVersion` yet) it replaces the block's key, as 0.1.4 let
+ * the var win over the file; later it only fills a block with no credential.
+ */
+export function apiKeyRefMove(config: ResolvedConfig, apiKeyRef: string | undefined): ApiKeyRefMove | null {
+  const ref = customRef(apiKeyRef);
+  if (!ref || config.env.HONCHO_API_KEY?.trim() || !config.env[ref]?.trim()) return null;
+  const block = blockOf(config);
+  const reference = `\${${ref}}`;
+  if (block.apiKey === reference || (block.oauth && typeof block.oauth === "object")) return null;
+  const upgrading = block.schemaVersion === undefined;
+  if (!upgrading && typeof block.apiKey === "string" && block.apiKey.trim()) return null;
+  return { ref, reference };
+}
+
+/** Write the move into this host's block (locked, atomic) and use the key for this run. */
+export async function saveApiKeyRef(config: ResolvedConfig, move: ApiKeyRefMove): Promise<void> {
+  config.apiKey = expandEnvRefs(move.reference, config.env);
+  config.auth = { source: "apiKey" } as Omit<Credential, "token">;
+  await saveHost(config.path, config.host, { apiKey: move.reference }, dshHonchoReader);
+}
+
+/** One line for a later start where `apiKeyRef` still names a var the block doesn't use, else null. */
+export function apiKeyRefNotice(config: ResolvedConfig, apiKeyRef: string | undefined): string | null {
+  const ref = customRef(apiKeyRef);
+  if (!ref) return null;
+  if (blockOf(config).apiKey === `\${${ref}}`) {
+    return `apiKeyRef is no longer read; hosts.${config.host}.apiKey holds \${${ref}}. You can remove apiKeyRef from the plugin config.`;
+  }
+  return `apiKeyRef ("${ref}") is no longer read. To use that key, set hosts.${config.host}.apiKey to "\${${ref}}" or set HONCHO_API_KEY.`;
 }
 
 /**
