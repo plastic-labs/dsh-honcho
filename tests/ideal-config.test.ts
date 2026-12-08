@@ -1,15 +1,13 @@
 /**
- * The plugin end to end against a recorded fake Honcho: an older config file is
- * moved into `hosts.dsh`, a session starts with the peer card and no context()
- * call ever, capture sends what the user and assistant said (and nothing else) to a
- * Honcho session named after the dsh session with its repo and host scopes,
- * and `honcho_chat` reaches peer and workspace chat.
+ * The plugin against a recorded fake Honcho, for the paths an e2e run can't
+ * trigger cheaply: a subagent session (never injected or captured) and a
+ * background dialectic that outlasts the first step's budget. Ordinary turns
+ * (card once, no context(), capture, recall) are left to the e2e suite.
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { apply } from "../src/index.ts";
@@ -85,125 +83,6 @@ const userMessage = (text: string, kind = "user") => ({
   type: "user/message",
   data: { content: [{ type: "text", text }], source: { kind } },
 });
-const assistantMessage = (text: string) => ({
-  type: "assistant/message",
-  data: { message: { content: [{ type: "text", text }] } },
-});
-
-test("upgrade, session start, capture and recall", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "dsh-honcho-ideal-"));
-  const configPath = join(dir, "config.json");
-  writeFileSync(
-    configPath,
-    JSON.stringify({
-      apiKey: "test-key",
-      peerName: "user",
-      hosts: {
-        dsh: { workspace: "ws", observationMode: "directional", injection: { perTurn: ["dialectic"] }, messageUpload: {} },
-        harness: { workspace: "other", sessionStrategy: "global" },
-      },
-    }),
-  );
-  // A repo and a worktree of it: both are the repo's scope.
-  const repo = join(dir, "my-repo");
-  mkdirSync(repo);
-  execFileSync("git", ["init", "-q"], { cwd: repo });
-  execFileSync("git", ["-c", "user.name=u", "-c", "user.email=u@x", "commit", "-q", "--allow-empty", "-m", "i"], { cwd: repo });
-  const worktree = join(dir, "my-repo-feature");
-  execFileSync("git", ["worktree", "add", "-q", worktree], { cwd: repo });
-
-  const honcho = fakeHoncho(["Name: user", "Prefers tabs"]);
-  const log = new Map<string, { session: object; events: object[] }>();
-  try {
-    const { ctx, fire, call } = stubContext(log);
-    apply(ctx as never, { configPath });
-
-    // ── migration: settings land in hosts.dsh; the top level and other hosts stay ──
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    const file = JSON.parse(readFileSync(configPath, "utf-8"));
-    expect(file.hosts.dsh).toEqual({ workspace: "ws", apiKey: "test-key", peerName: "user", schemaVersion: 2 });
-    expect(file.apiKey).toBe("test-key");
-    expect(file.peerName).toBe("user");
-    expect(file.hosts.harness).toEqual({ workspace: "other", sessionStrategy: "global" });
-
-    // ── session start: the peer card, once ──
-    const agent = { session: { id: "Session-7", header: { cwd: worktree } } };
-    const enter = { kind: "enter", messages: [userMessage("hi").data] };
-    const turn1 = await fire("agent/pre-step", { agent, messages: [], step: 1 }, async () => enter);
-    const injected = JSON.stringify((turn1[0] as { messages: unknown[] }).messages.at(-1));
-    expect(injected).toContain("Prefers tabs");
-    expect(injected).toContain("`my-repo`");
-    expect(honcho.sent.map((r) => r.path)).toContain("/v3/workspaces/ws/peers/user/card");
-
-    const beforeTurn2 = honcho.sent.length;
-    await fire("agent/pre-step", { agent, messages: [], step: 1 }, async () => enter);
-    await fire("agent/pre-step", { agent, messages: [], step: 2 }, async () => enter);
-    expect(honcho.sent.length).toBe(beforeTurn2); // nothing between dialectics
-    expect(honcho.sent.some((r) => r.path.endsWith("/context"))).toBe(false);
-
-    // ── capture ──
-    const long = "x".repeat(50_000);
-    log.set("Session-7", {
-      session: { cwd: worktree },
-      events: [
-        userMessage("I prefer tabs over spaces."),
-        userMessage("/honcho flush"),
-        userMessage("<system-reminder>background</system-reminder>"),
-        userMessage("<honcho-memory>card</honcho-memory>", "plugin"),
-        { type: "tool/call", data: { name: "bash", arguments: JSON.stringify({ command: "pnpm build" }) } },
-        assistantMessage(long),
-      ],
-    });
-    await fire("agent/turn-stopping", { agent });
-
-    const created = honcho.sent.filter((r) => r.method === "POST" && r.path === "/v3/workspaces/ws/sessions");
-    expect(created).toHaveLength(1);
-    expect(created[0]!.body.id).toBe("session-7");
-    expect(created[0]!.body.scopes).toEqual(["my-repo", hostname().split(".")[0]!.toLowerCase().replace(/[^a-z0-9-_]/g, "-")]);
-    expect(Object.keys(created[0]!.body.peers)).toEqual(["user", "dsh"]);
-
-    const uploads = honcho.sent.filter((r) => r.path === "/v3/workspaces/ws/sessions/session-7/messages");
-    const messages = uploads.flatMap((r) => r.body.messages) as { peer_id: string; content: string }[];
-    expect(messages.map((m) => m.peer_id)).toEqual(["user", "dsh", "dsh", "dsh"]);
-    expect(messages[0]!.content).toBe("I prefer tabs over spaces.");
-    expect(messages.slice(1).map((m) => m.content.slice(0, 11))).toEqual(["[Part 1/3] ", "[Part 2/3] ", "[Part 3/3] "]);
-    expect(messages.slice(1).map((m) => m.content.replace(/^\[Part \d\/3\] /, "")).join("")).toBe(long);
-
-    // A later turn adds messages without re-creating the session or re-attaching scopes.
-    log.get("Session-7")!.events.push(userMessage("and 2-space YAML"));
-    await fire("agent/turn-stopping", { agent });
-    expect(honcho.sent.filter((r) => r.path === "/v3/workspaces/ws/sessions")).toHaveLength(1);
-
-    // ── recall ──
-    const chatAbout = (query: string) =>
-      honcho.sent.find((r) => r.path === "/v3/workspaces/ws/peers/user/chat" && r.body.query === query)!;
-
-    // With no scope or workspace, the question 0.1.x asked: the user's own view,
-    // in this session, at Honcho's default reasoning.
-    expect(await call("honcho_chat", { query: "how do they indent?" }, agent)).toEqual({ text: "They prefer tabs." });
-    expect(chatAbout("how do they indent?").body).toMatchObject({ session_id: "session-7" });
-    expect(chatAbout("how do they indent?").body.reasoning_level).toBeUndefined();
-    expect(chatAbout("how do they indent?").body.target).toBeUndefined();
-
-    expect(await call("honcho_chat", { query: "tabs?", scope: "my-repo", reasoning_level: "low" }, agent)).toEqual({
-      text: "They prefer tabs.",
-    });
-    expect(chatAbout("tabs?").body).toMatchObject({ query: "tabs?", scope: "my-repo", reasoning_level: "low" });
-    expect(chatAbout("tabs?").body.session_id).toBeUndefined();
-    expect(chatAbout("tabs?").body.target).toBeUndefined();
-
-    await call("honcho_chat", { query: "who is here?", workspace: true }, agent);
-    const workspaceChat = honcho.sent.find((r) => r.path === "/v3/workspaces/ws/chat")!;
-    expect(workspaceChat.body).toMatchObject({ query: "who is here?" });
-    expect(workspaceChat.body.reasoning_level).toBeUndefined();
-
-    await call("honcho_search", { query: "tabs" });
-    const conclusions = honcho.sent.find((r) => r.path.endsWith("/conclusions/query"))!;
-    expect(conclusions.body.filters).toMatchObject({ level: { in: ["deductive", "inductive", "contradiction"] } });
-  } finally {
-    honcho.restore();
-  }
-});
 
 test("a subagent session is neither injected into nor captured", async () => {
   const configPath = join(mkdtempSync(join(tmpdir(), "dsh-honcho-sub-")), "config.json");
@@ -219,39 +98,6 @@ test("a subagent session is neither injected into nor captured", async () => {
     await fire("agent/pre-step", { agent, messages: [], step: 1 }, async () => ({ kind: "enter", messages: [] }));
     await fire("agent/turn-stopping", { agent });
     expect(honcho.sent).toEqual([]);
-  } finally {
-    honcho.restore();
-  }
-});
-
-test("the background dialectic runs on the 1st step and every 5th, from the user's view; no context() ever", async () => {
-  const configPath = join(mkdtempSync(join(tmpdir(), "dsh-honcho-dialectic-")), "config.json");
-  writeFileSync(configPath, JSON.stringify({ hosts: { dsh: { apiKey: "k", peerName: "user", workspace: "ws", schemaVersion: 2 } } }));
-  const honcho = fakeHoncho(["Prefers tabs"]);
-  const log = new Map<string, { session: object; events: object[] }>();
-  try {
-    const { ctx, fire, contexts } = stubContext(log);
-    apply(ctx as never, { configPath });
-    const agent = { session: { id: "s-1", header: { cwd: "/tmp" } } };
-    const enter = async () => ({ kind: "enter", messages: [userMessage("hi").data] });
-    const dialectics = () =>
-      honcho.sent.filter((r) => r.path === "/v3/workspaces/ws/peers/user/chat" && r.body.query.startsWith("In two or three sentences"));
-
-    for (let step = 1; step <= 11; step++) {
-      await fire("agent/pre-step", { agent, messages: [], step }, enter);
-      await new Promise((resolve) => setTimeout(resolve, 5)); // let a background call land
-    }
-
-    expect(dialectics()).toHaveLength(3); // steps 1, 6, 11
-    for (const d of dialectics()) {
-      expect(d.body).toMatchObject({ session_id: "s-1", reasoning_level: "low" });
-      expect(d.body.target).toBeUndefined();
-    }
-    expect(honcho.sent.filter((r) => r.path.endsWith("/card"))).toHaveLength(1);
-    expect(honcho.sent.some((r) => r.path.endsWith("/context") || r.path.includes("/representation"))).toBe(false);
-    // The answer joins the memory block next to the peer card.
-    expect(contexts.at(-1)).toContain("Prefers tabs");
-    expect(contexts.at(-1)).toContain("[What Honcho concludes about user]\nThey prefer tabs.");
   } finally {
     honcho.restore();
   }

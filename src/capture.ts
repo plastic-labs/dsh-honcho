@@ -94,7 +94,8 @@ export function chunkContent(content: string, max: number = MAX_MESSAGE_CHARS): 
     if (split < max * 0.25) split = remaining.lastIndexOf(" ", max);
     if (split < max * 0.25) split = max;
     chunks.push(remaining.slice(0, split));
-    remaining = remaining.slice(split).trimStart();
+    // No trim: the parts must join back to the exact text, whitespace included.
+    remaining = remaining.slice(split);
   }
   return chunks.map((chunk, i) => `[Part ${i + 1}/${chunks.length}] ${chunk}`);
 }

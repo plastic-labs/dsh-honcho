@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { readCursor, writeCursor, isHarnessInjected, selectMessages } from "../src/capture.ts";
+import { chunkContent, readCursor, writeCursor, isHarnessInjected, selectMessages } from "../src/capture.ts";
+import { sessionScopes } from "../src/git.ts";
+import { createTools } from "../src/tools.ts";
 import { escapeFence, renderSessionStart } from "../src/memory.ts";
 import { redactSecrets } from "../src/redact.ts";
 
@@ -307,5 +310,69 @@ describe("describeError", () => {
     expect(describeError(error)).toBe(
       "HTTP 422: messages.0.content: Input should be a valid string; messages.0.peer_id: Field required",
     );
+  });
+});
+
+describe("chunkContent", () => {
+  const strip = (part: string) => part.replace(/^\[Part \d+\/\d+\] /, "");
+  test.each([
+    ["short text is one part, unprefixed", "hello", 10, ["hello"]],
+    ["long text splits into numbered parts that rejoin", "x".repeat(25), 10, ["[Part 1/3] xxxxxxxxxx", "[Part 2/3] xxxxxxxxxx", "[Part 3/3] xxxxx"]],
+  ])("%s", (_name, input, max, expected) => {
+    expect(chunkContent(input, max)).toEqual(expected);
+  });
+  test("a 50k message is never cut", () => {
+    const long = "y".repeat(50_000);
+    const parts = chunkContent(long);
+    expect(parts.length).toBe(3);
+    expect(parts.map(strip).join("")).toBe(long);
+  });
+  test("splits at a newline or space keep that whitespace: the parts rejoin byte for byte", () => {
+    const lines = Array.from({ length: 400 }, (_, i) => `  line ${i}\t with  spaces `).join("\n");
+    const words = Array.from({ length: 3_000 }, (_, i) => `w${i}`).join("   ");
+    for (const text of [lines, words]) {
+      const parts = chunkContent(text, 1_000);
+      expect(parts.length).toBeGreaterThan(1);
+      expect(parts.map(strip).join("")).toBe(text);
+    }
+  });
+});
+
+describe("sessionScopes", () => {
+  test("a linked worktree shares the repo's scope; outside git it is the folder; host is short and sanitized", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-scopes-"));
+    const repo = join(dir, "my-repo");
+    mkdirSync(repo);
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["-c", "user.name=u", "-c", "user.email=u@x", "commit", "-q", "--allow-empty", "-m", "i"], { cwd: repo });
+    const worktree = join(dir, "my-repo-feature");
+    execFileSync("git", ["worktree", "add", "-q", worktree], { cwd: repo });
+    const plain = join(dir, "Plain Dir");
+    mkdirSync(plain);
+
+    expect(sessionScopes(worktree, "Laptop.local")).toEqual(["my-repo", "laptop"]);
+    expect(sessionScopes(plain, "laptop")).toEqual(["plain-dir", "laptop"]);
+    expect(sessionScopes(undefined, "laptop")).toEqual(["laptop"]);
+  });
+});
+
+describe("honcho_chat arguments", () => {
+  const agent = { session: { id: "s-1", header: { cwd: "/tmp/repo" } } };
+  test.each([
+    ["default: the user's own view, in this session, Honcho's default reasoning", { query: "q" },
+      { workspace: false, session: { dshSessionId: "s-1", cwd: "/tmp/repo" } }],
+    ["scope and a level: no session", { query: "q", scope: "my-repo", reasoning_level: "low" },
+      { scope: "my-repo", workspace: false, reasoningLevel: "low" }],
+    ["workspace: no session", { query: "q", workspace: true }, { workspace: true }],
+  ])("%s", async (_name, args, expected) => {
+    const calls: unknown[] = [];
+    const gateway = {
+      chat: async (_query: string, options: unknown) => (calls.push(options), "answer"),
+      searchMessages: async () => [],
+      searchConclusions: async () => [],
+    };
+    const chat = createTools(gateway).find((t) => t.name === "honcho_chat")!;
+    expect(await (chat as any).execute(args, { agent })).toEqual({ text: "answer" });
+    expect(calls).toEqual([expected]);
   });
 });
