@@ -42,7 +42,7 @@ test("a refused connection never escapes as an unhandled rejection", async () =>
   const configPath = join(mkdtempSync(join(tmpdir(), "dsh-honcho-down-")), "config.json");
   writeFileSync(
     configPath,
-    JSON.stringify({ peerName: "abigail", auth: { apiKey: "test-key" }, injection: { perTurn: ["userContext", "dialectic"] } }),
+    JSON.stringify({ hosts: { dsh: { peerName: "user", apiKey: "test-key" } } }),
   );
 
   const unhandled: unknown[] = [];
@@ -58,7 +58,7 @@ test("a refused connection never escapes as an unhandled rejection", async () =>
     const { ctx, fire, call } = stubContext();
     apply(ctx as never, { configPath });
 
-    // Turn 1 runs memory fetch and the background dialectic against a dead Honcho.
+    // Turn 1 fetches the peer card against a dead Honcho.
     await fire(
       "agent/pre-step",
       { agent: { session: { id: "session-1", header: { cwd: "/tmp/project" } } }, messages: [], step: 1 },
@@ -67,7 +67,7 @@ test("a refused connection never escapes as an unhandled rejection", async () =>
     // The model-callable tools that share the same call shape. They report the
     // failure as text; they must not throw and must not orphan a rejection.
     await call("honcho_chat", { query: "what do I like?" });
-    await call("honcho_remember", { content: "prefers tabs" });
+    await call("honcho_chat", { query: "what do I like?", workspace: true });
     await call("honcho_search", { query: "tabs" });
 
     // Orphaned rejections are reported on a later tick, after the awaits above.

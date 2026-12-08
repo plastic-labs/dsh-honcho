@@ -1,12 +1,11 @@
 /**
- * Minimal git context for session naming.
- *
- * Deliberately tiny — shared git context belongs in the integration core
- * alongside proper worktree resolution. Until then: two calls, both bounded,
- * both failing to `undefined` rather than throwing.
+ * Scopes a new Honcho session joins: its git repository and this machine.
+ * Bounded, and failing to the directory name rather than throwing.
  */
 
 import { execFileSync } from "node:child_process";
+import { hostname } from "node:os";
+import { basename, dirname, resolve } from "node:path";
 
 function git(cwd: string, args: string[]): string | undefined {
   try {
@@ -16,38 +15,34 @@ function git(cwd: string, args: string[]): string | undefined {
       timeout: 2_000,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    const value = out.trim();
-    return value || undefined;
+    return out.trim() || undefined;
   } catch {
-    // Not a repo, git absent, detached HEAD, timeout — all "no git context".
+    // Not a repo, git absent, timeout — all "no git context".
     return undefined;
   }
 }
 
-/** Current branch, or undefined outside a repo / on a detached HEAD. */
-export function currentBranch(cwd: string): string | undefined {
-  const branch = git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  return branch === "HEAD" ? undefined : branch;
+/**
+ * Repository name for `cwd`. Linked worktrees share the repo's name: it comes
+ * from `--git-common-dir`, which points at the main checkout's `.git` from every
+ * worktree. Outside a repository, the directory name.
+ */
+export function repoName(cwd: string): string {
+  const common = git(cwd, ["rev-parse", "--git-common-dir"]);
+  if (!common) return basename(resolve(cwd));
+  const dir = resolve(cwd, common);
+  return basename(dir) === ".git" ? basename(dirname(dir)) : basename(dir).replace(/\.git$/, "");
 }
 
-/**
- * Repository root. `--show-toplevel` resolves a worktree to the worktree's own
- * root, not the main repo's — so two worktrees of one repo get separate
- * per-repo sessions. Proper worktree collapsing is core's job.
- */
-export function repoRoot(cwd: string): string | undefined {
-  return git(cwd, ["rev-parse", "--show-toplevel"]);
+/** A scope name as sessions join it: lowercase, anything but `a-z0-9-_` as `-`. */
+export function sanitizeScope(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9-_]/g, "-");
 }
 
-/**
- * The `origin` remote URL, or undefined outside a repo / without an origin.
- * git walks up from `cwd` to find the repo itself, so no root resolution is
- * needed here.
- *
- * Read from config rather than `git remote get-url`, which applies each
- * machine's own `url.<base>.insteadOf` rewrites — the raw configured URL is
- * what stays comparable across machines.
- */
-export function originRemote(cwd: string): string | undefined {
-  return git(cwd, ["config", "--get", "remote.origin.url"]);
+/** The repo scope (when the session has a `cwd`) and the short hostname, sanitized. */
+export function sessionScopes(cwd: string | undefined, host: string = hostname()): string[] {
+  const scopes = [...(cwd ? [repoName(cwd)] : []), host.split(".")[0] ?? ""]
+    .map(sanitizeScope)
+    .filter((s) => /[a-z0-9]/.test(s));
+  return [...new Set(scopes)];
 }

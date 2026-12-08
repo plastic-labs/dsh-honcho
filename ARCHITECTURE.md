@@ -5,8 +5,9 @@ How `dsh-honcho` is built, and why each piece is where it is. For usage, see the
 
 Verified against DeepSeek Harness `0.1.2-alpha.3`, `@deepseek-ai/cordis` `4.0.2`, and
 `@honcho-ai/sdk` `2.4.0`. Claims below carry `file:line` where they were checked against source. Since 0.1.4
-the plugin typechecks against dsh `0.2.1-rc.2` and has been run on `0.1.2-rc.1` through `0.2.1-rc.4`, but the
-`file:line` references still point at `0.1.2-alpha.3` and may have drifted.
+the plugin typechecks against dsh `0.2.1-rc.2` and has been run on `0.1.2-rc.1` through `0.2.2-rc.1`, but the
+`file:line` references still point at `0.1.2-alpha.3` and may have drifted. The Honcho side is
+`@honcho-ai/sdk` `2.8.0` and `@honcho-ai/harness-plugin-core` `0.2.0` (config schema v2).
 
 ---
 
@@ -32,21 +33,21 @@ Each behavior is a listener on one documented seam.
 
 | Behavior | Seam | Mode | Note |
 |---|---|---|---|
-| Materialize the Honcho session | `agent/session-start` | emit | **Not awaited.** Re-fires on `clear` and `compact`. |
-| Fetch + register memory | `agent/pre-step` | waterfall | Awaited. The only seam that runs before the first model request. |
-| Capture user turns | `session/event` → `user/message` | emit | Filtered on `source.kind` — see below. |
+| Directives | `ctx.systemPrompt.section` | — | Static; sits in the cached prompt prefix. |
+| Peer card, once per session | `agent/pre-step` | waterfall | Awaited, bounded. The only seam that runs before the first model request. Skipped on later turns, on resume, and for subagents. |
+| Background dialectic | `agent/pre-step` | waterfall | On the 1st step of a session and every 5th. Awaited on the first step only, inside the same bound; never on later steps. Skipped for subagents. |
+| Capture user turns | `session/event` → `user/message` | emit | Filtered on `source.kind`, harness-injected text and slash commands — see below. |
 | Capture assistant turns | `session/event` → `assistant/message` | emit | Envelope is `{ turn, step, message }`. |
-| Capture tool activity | `session/event` → `tool/call` | emit | Under `capture.saveToolUse`; no extra listener, just a wider selection. |
 | Flush before context loss | `session/event` → `compaction/start` | emit | The lock brackets the whole operation. |
 | Flush at the turn boundary | `agent/turn-stopping` | serial | Awaited before the boundary commits. |
 | Final flush | `ctx.effect` disposer | — | See "Teardown". |
-| Tools | `ctx.tools.register` | — | Three; see "Tools". |
-| `/honcho` | `ctx.commands.register` | — | Executes without creating a model message. |
+| Tools | `ctx.tools.register` | — | Two; see "Tools". |
+| `/honcho` | `ctx.commands.register` | — | Executes without creating a model message. Registered even without a credential: it is how you sign in. |
 | Skill | `skill-filesystem` `customSkillDirs` | — | Zero code; a config row. |
 
-`inject = ["tools", "systemPrompt"]` are hard requirements. `sessionQuery`, `commands`, and `credentials` are
-queried with `ctx.get()` at their use site, because each is an abstract seam that a deployment may not have
-mounted — a missing one degrades that feature instead of refusing to load the plugin.
+`inject = ["tools", "systemPrompt"]` are hard requirements. `sessionQuery` and `commands` are injected where they
+are used, because each is an abstract seam that a deployment may not have mounted — a missing one degrades that
+feature instead of refusing to load the plugin.
 
 ### Teardown
 
@@ -61,81 +62,46 @@ awaits them (`packages/core/session/src/index.ts:62`). Async disposers *are* awa
 
 ## Injection
 
-Three surfaces.
+Directives, the user's peer card (fetched once, at session start) and the background dialectic's latest answer.
+No `session.context()` call at all, and no refresh. Everything else is recalled on demand through `honcho_chat`.
+
+**Background dialectic** — unchanged from 0.1.x's defaults, which are now fixed: `userPeer.chat()` (the user's own
+view, no `target`) in the current session, with a standing question about the user, at `low`, the answer capped at
+600 characters. It runs on the 1st `agent/pre-step` of a session and every 5th after that (6th, 11th, …), at most
+one in flight per session. The first is awaited together with the peer card inside the 5-second bound; later ones
+are not awaited, and their answer re-renders the memory block from what is already fetched.
 
 **Directives** — a `ctx.systemPrompt.section()`. Constant for the process, so it sits in the cached prompt
-prefix at no recurring cost.
+prefix at no recurring cost. They steer the model to `honcho_chat`, since nothing else brings memory in.
 
-**Ambient memory** — profile, session summary, and the relevant slice of the representation, via
-`ctx.systemPrompt.context()`. This is dsh's cache-safe dynamic-context slot: it lands *after* retained history
-and is logged only when it changed, where a prompt section would invalidate the whole KV-cache prefix.
+**Peer card** — `userPeer.getCard()`, fetched in the first `agent/pre-step` of a session and rendered with the
+session's scope names into a `<honcho-memory>` block. Stored card text is fenced (`<` of a stored
+`</honcho-memory>` becomes `&lt;`) so it cannot close the block early.
 
-**Dialectic is deliberately not injected.** It is a question asked about the *current* message, so a
-background-refreshed snapshot would answer the previous turn's question inside this turn's prompt, with no
-marker saying so. It is a tool instead, where it runs against the actual question and its latency is visible.
+### Turn 1
 
-### Registering resolved text, not a cache read
+`agent/created` is `emit`, so it is not awaited, and an async fetch started there can resolve after turn 1's
+`pre-step` has claimed its batch. `agent/pre-step` is a waterfall and therefore awaited, so the fetch happens
+there, bounded at **5 seconds**.
 
-`PromptContext.text` accepts `string | ((ctx) => string)` and the callback form is **synchronous**
-(`packages/core/system-prompt/src/index.ts:83`), while Honcho calls are not. Rather than have a sync callback
-read an async-refreshed cache, we fetch first and register the resolved string —
-`ctx.systemPrompt.context()` returns a disposer, so an update is dispose-then-re-register.
+A context registered during pre-step does not reach the request it was registered for (verified against a live
+harness), so the block goes two ways: appended to the first request as a message with its own `honcho` source
+kind, which also keeps it in the session's history, and registered with `ctx.systemPrompt.context()` so it
+survives compaction. The registration uses `interpolate: false`, because memory can contain `{{…}}` (a GitHub
+Actions expression) that dsh would otherwise resolve as a prompt variable.
 
-That removes three failure modes structurally rather than by guard:
+A session whose cursor shows it already sent messages is a resume: its history already has the block, so no
+fetch happens. In the headless profile, where every `--session-id` turn is a new process, a resumed turn makes
+no Honcho call before its first request.
 
-- **No cold cache.** Nothing is registered until there is something to register, so dsh's visible
-  `Current runtime context: none. Earlier runtime-context snapshots no longer apply.` line
-  (`packages/core/agent-loop/src/runtime-context.ts:13,66`) cannot be emitted.
-- **No sync/async impedance** — the callback form is unused.
-- **No stale-vs-fresh ambiguity** inside one assembly.
-
-Two constraints remain: all contributors join into **one** snapshot ordered by `order`, and a composition can
-drop runtime context entirely — `ctx.systemPrompt.suppressRuntimeContext()` scope-wide, or
-`includeRuntimeContext: false` on the system-prompt plugin. Either way injection silently stops working, so a
-`system-prompt/assemble` listener checks whether our context actually survived into a real assembly and warns
-once if it did not. `/honcho` reports it too.
+A composition can drop runtime context entirely — `ctx.systemPrompt.suppressRuntimeContext()` scope-wide, or
+`includeRuntimeContext: false` on the system-prompt plugin — so a `system-prompt/assemble` listener checks
+whether the block survived into a real assembly and warns once if it did not.
 
 Section and context orders are plain numbers rather than `getSectionOrder`/`getContextOrder`, which do not
 exist in every supported dsh version. The directives section sits at 650, between the harness's `TEAM_POLICY`
 (600) and `PTC_ONLY` (800) — 500 would collide with `PLAN_POLICY`. Runtime contexts are centrally allocated
 only up to 120, so memory at 500 sorts last among them.
-
-### Turn 1
-
-`agent/session-start` is `emit`, so it is not awaited (`packages/core/agent/src/runtime-types.ts:224`), and an
-async fetch started there can resolve after turn 1's `pre-step` has claimed its batch. `agent.inject()` carries
-the same caveat in its own docs — "may miss a request whose pre-step already claimed its batch"
-(`runtime-types.ts:141-148`). That is precisely the defect that disqualified the hook bridge, and it is
-reproducible natively.
-
-So the fetch happens in `agent/pre-step`, which is a waterfall and therefore awaited. It also carries the
-incoming messages, which supply the semantic search query — one seam, both properties. The first request waits
-up to **5 seconds**; every later turn refreshes in the background and never blocks. For comparison,
-claude-honcho's per-turn hook budgets `DIALECTIC_TIMEOUT_MS = 120000` against a 125s ceiling and says so in
-its own comment: "the user's turn blocks for up to this long when dialectic is enabled"
-(`claude-honcho/plugins/honcho/src/hooks/user-prompt.ts:55-64`).
-
-The trade is observability: a fetch that errors or times out reuses the previous snapshot, which is
-indistinguishable from success. `/honcho` reports `last fetch` and the last error for exactly that reason.
-
-### What gets fetched, and what gets stripped
-
-One call. `session.context({ peerTarget, peerPerspective, representationOptions })` returns messages, summary,
-`peerRepresentation`, and `peerCard` together (`repos/honcho/src/schemas/api.py:499-512`).
-
-- The current user message is passed as `searchQuery`, making recall associative rather than merely recent.
-- **`limitToSession` is deliberately not set.** It "narrows recall the same way `sessions` does: explicit-only
-  conclusions, and the peer card is omitted because it carries no per-session provenance"
-  (`repos/honcho/src/routers/sessions.py:740-744`) — discarding exactly the cross-session synthesis the Deriver
-  and Dreamer produce.
-- Representations are filtered before injection: `**Pattern** [medium]` and `[low]` blocks go entirely, as do
-  `Type:`, `Sources:`, and `Premises:` provenance lines. The model needs the high-confidence claims, not the
-  evidence chain it still pays tokens for.
-- Parts are assembled under a character budget by priority — **peer card > session summary > representation** —
-  whole or not at all, because a representation cut mid-observation is noise.
-- `injection.sessionStart` selects which parts appear at all, and `injection.perTurn` decides whether the
-  snapshot is refreshed as the conversation moves or pinned at session start. Components in the canonical
-  schema that this plugin does not implement are reported at startup instead of being silently dropped.
 
 ---
 
@@ -158,7 +124,12 @@ Honcho's own injected memory back into Honcho**, a closed loop that degrades the
 
 Capture filters on `source.kind === "user"` (`packages/llm/llm/src/message.ts:102-107`), then additionally
 drops harness-injected prompts — system reminders, task notifications, command envelopes — or every wake-up
-lands in memory as something the user said.
+lands in memory as something the user said. Slash commands are dropped too: dsh runs the commands it knows
+without a model message, but the headless profile and an unknown command send the text to the model. A message
+that opens with an existing root path (`/tmp is full`) is text, not a command.
+
+Text is redacted, then split: a message over 24,000 characters becomes `[Part i/N]` messages, broken at a
+newline or space where one is near. Nothing is truncated. Tool activity is never captured.
 
 ### Cursor, not queue
 
@@ -167,15 +138,13 @@ dsh already owns a durable, replayable session log, and `ctx.sessionQuery.readSe
 an event count persisted to `~/.honcho/dsh/cursors.json` and advanced only after a successful upload. Each
 flush re-derives the unsent slice with `events.slice(sent)`.
 
-**The cursor is keyed by dsh session id, not by Honcho session name**, and the distinction is load-bearing.
-Many dsh sessions map to one Honcho session: every `dsh --profile headless` invocation opens a new one, and so
-does each fresh chat in the same directory. Their event logs are independent and each starts at zero, so a
-counter shared across them compares the second run's event count against the first run's high-water mark and
-silently uploads nothing. Verified on a real VM — three headless runs in one directory produced three session
-logs (82, 90, and 66 events) all targeting the Honcho session `<peer>-<dir>`. Only the dsh session id is a key
-under which "events already uploaded" means anything; the Honcho session name is the upload *target*, nothing
-more. Entries are pruned after 14 days, and the older bare-number file shape is still read so an upgrade does
-not re-upload a session's whole history.
+**The cursor is keyed by dsh session id.** Each dsh session's event log is independent and starts at zero, so
+the dsh session id is the only key under which "events already uploaded" means anything. (Before 0.2.0 many dsh
+sessions shared one Honcho session, and a cursor keyed by the Honcho name compared one run's events against
+another's high-water mark.) A fork starts at its `inheritedEventCount`: the inherited prefix already went to
+the parent's Honcho session. Entries are pruned after 14 days, and the older bare-number file shape is still
+read so an upgrade does not re-upload a session's whole history. The entry also records that the Honcho session
+was created with its scopes (`scoped`), so scopes are attached exactly once.
 
 Retry across network failure, crash durability, and torn-write tolerance all fall out of that, with no queue
 format to own. A failed upload leaves the cursor where it was, so the slice retries on the next flush.
@@ -186,7 +155,7 @@ then disabled and injection and tools continue.
 ### Redaction
 
 Every captured message is scrubbed before upload, using the rules ported from `claude-honcho/src/redact.ts`
-plus any user `capture.noisePatterns`. A coding harness holds whatever is on screen — pasted keys, `.env`
+and extended since. A coding harness holds whatever is on screen — pasted keys, `.env`
 contents, customer data — so capture without scrubbing is an exfiltration path, and the two ship together.
 The rules are regexes and therefore best-effort. They cover labeled secrets (`NAME=value`, `"name": "value"`,
 `name: value`), private key blocks, JWTs, cookies, and the common vendor token shapes. A bare 40-character
@@ -195,92 +164,71 @@ AWS secret is not matched: it is indistinguishable from a git hash or any other 
 ### Subagents
 
 Global `session/event` listeners see subagent sessions too; scope filtering narrows only agent-scoped listeners
-(`packages/core/session/src/index.ts:74`). Subagents read the parent's context and write nothing, matching
-`observe_others: true / observe_me: false`.
+(`packages/core/session/src/index.ts:74`). A subagent session (`header.origin === "subagent"` or a
+`delegationDepth` above zero) is neither captured nor injected into: its "user" turns are the parent agent's
+prompts, not the user's. dsh has no cron or heartbeat runs; if it grows them, they belong in the same skip.
 
 ---
 
 ## Configuration
 
-`~/.honcho/config.json`, shared with `claude-honcho`, `codex-honcho`, and the other integrations. Root holds
-identity and connection; `hosts.dsh` holds behavior. Resolution:
+`~/.honcho/config.json` through `@honcho-ai/harness-plugin-core` 0.2.0 (config schema v2). The plugin reads one
+block, `hosts.<host>` (`dsh` unless the cordis row says otherwise), and nothing else in the file. Its settings
+are `apiKey` or `oauth`, `peerName`, `workspace`, `aiPeer` and `baseUrl`; everything else is fixed. Resolution:
 
 ```
-HONCHO_* env
-  ▶ credential seam (when mounted)
-  ▶ hosts.dsh.<key>
-  ▶ root (identity + connection + switches only)
-  ▶ bucket default (coding → observationMode: unified)
-  ▶ built-in
+HONCHO_* env (HONCHO_API_KEY, HONCHO_PEER_NAME, HONCHO_WORKSPACE, HONCHO_AI_PEER, HONCHO_BASE_URL)
+  ▶ hosts.<host>
+  ▶ defaults: workspace "dsh", aiPeer = the host key, peerName = $USER, baseUrl = Honcho cloud
 ```
 
-Two deliberate omissions:
+Credentials come from core's `pickCredential` at startup and `ensureFreshCredential` before every batch of
+requests: `HONCHO_API_KEY`, then a live `oauth` grant (cloud only), then `apiKey`. A refresh supersedes the
+previous access token, so the gateway writes the new token onto its held SDK clients rather than caching one.
+`/honcho login` runs the device flow with client id `dsh-honcho`, falling back to `honcho-cli` while cloud
+answers `invalid_client` for it, and saves the grant to `hosts.<host>.oauth` only. The grant records the client
+that issued it, and core refreshes with that client.
 
-- **`globalOverride` is unsupported.** Both legacy readers implement it as a root boolean that *inverts* this
-  ladder (`claude-honcho/src/config.ts:324-327`), so the resolved workspace can differ from what the file
-  appears to say.
-- **Legacy behavioral keys at root are ignored.** Only `apiKey` and `endpoint` are read in their legacy
-  spelling, because those are the two still legal at root under the canonical shape. This is the rule that
-  keeps `core-shim.ts` deletable — `claude-honcho`'s `config.ts` is 1,014 lines and legacy support is most of
-  why.
+**Migration.** `apply()` is synchronous, so it reads the file as core's `hostMigration` will leave it — the
+first run after an upgrade already sees a top-level `apiKey`, `peerName` or `baseUrl` — and then writes the
+migration with `migrateHost` in the background. That copies those settings into the block, renames old keys
+there, drops `DEAD_HOST_KEYS`, and marks the block `schemaVersion: 2`. It never touches the top level or another
+host's block; `honcho doctor` removes those once every plugin reads its own block, and `checkConfig`'s warnings
+are logged with a pointer to it until then.
 
-`baseUrl` is normalized by **stripping** any `/v3` suffix, not adding one: the SDK builds its own `/v3` request
-paths (`@honcho-ai/sdk/dist/client.js:122`), so a suffixed base URL double-versions behind a path-prefixed
-proxy.
+The SDK builds its own `/v3` request paths, so a stored `/v3` suffix is stripped before the client is built.
 
-The plugin's own `cordis.yml` schema carries plumbing only — `configPath`, `apiKeyRef`, `host`, `enabled`.
-Duplicating Honcho's keys into YAML would fork a source of truth shared by six integrations.
+The plugin's own `cordis.yml` schema carries plumbing only — `configPath` and `host`. 0.1.x's `apiKeyRef` and
+`enabled` are gone: `HONCHO_API_KEY` is the env override, and turning the plugin off is `dsh plugin remove`.
 
-### Sessions
+### Sessions and scopes
 
-`<peerName>-<dir>`, matching claude-honcho's `deriveSessionName` (`plugins/honcho/src/config.ts:778`) so
-sessions line up across integrations. An explicit root `sessions[cwd]` entry always wins.
-`SessionHeader.cwd` is optional (`packages/core/session/src/types.ts:68`), so its absence falls back rather
-than assuming `process.cwd()` — dsh sessions can be remote or sandboxed.
-
-All the canonical strategies are implemented — `per-directory`, `per-repo`, `git-remote`, `git-branch`,
-`per-session`, `global` — and an unrecognized value throws at load rather than silently doing something else.
-Three details worth keeping: `git-branch` and `git-remote` both collapse to the per-directory name when the
-git fact they need is missing, rather than inventing a placeholder that would fork memory; `per-session`
-strips dsh's `session-` id prefix instead of truncating, because dsh mints ids as `session-<n>` and a fixed
-truncation maps every session to one name; and `git-remote` reads `remote.origin.url` out of the config rather
-than through `git remote get-url`, which applies each machine's own `insteadOf` rewrites and so would defeat
-the point of a cross-machine name. A port is dropped for the same reason. What stays unreconcilable is a host
-spelled differently per machine: an ssh `Host` alias lives in the stored URL itself, so machines cloning
-through `github.com-work` and `github.com` still land in two sessions.
-
-`sessionPrefix` is a literal string in front of whatever a strategy derives, for making the originating
-machine visible in a shared workspace. It is applied outside the strategy switch and after the `sessions`
-override check, so a pinned name stays exactly as written.
-
-Honcho's guidance is still not to scope sessions too thin: the Deriver needs a single session to accumulate
-enough material to reason over, and both `git-branch` and `per-session` split a project's memory.
+One Honcho session per dsh session, named after the dsh session id (`session-<uuid>`), lowercased with anything
+outside `[a-z0-9_-]` replaced. It is created on first upload, in one request, with both peers on Honcho's
+default observation (each observes itself, neither the other). The first creation also attaches two scopes: the
+git repository — the parent of `git rev-parse --git-common-dir`, so every worktree of a repo shares one scope;
+the directory name outside git — and the short hostname. Attaching scopes to a session that already has messages
+queues a backfill server-side, so they are attached once and never again, including after a resume or
+compaction.
 
 ---
 
 ## Tools
 
-Three. `claude-honcho` registers eleven by default and a community dsh plugin shipped twenty-five before
-cutting to four for context efficiency; every schema costs tokens on every request.
+Two. Every schema costs tokens on every request.
 
 | Tool | Notes |
 |---|---|
-| `honcho_search` | Fans out to message search **and** conclusion query in parallel. Messages alone miss everything the Deriver and Dreamer inferred. |
-| `honcho_chat` | Dialectic. Slow by nature — the tool description says so, because the model should choose it deliberately. |
-| `honcho_remember` | Writes a conclusion. |
+| `honcho_chat` | Dialectic, the recall tool. `query`; optional `scope` (a name or a list), `workspace: true` (workspace-wide `honcho.chat`), `reasoning_level` (`minimal`…`max`; omitted, Honcho's default). With neither `scope` nor `workspace`, the call is 0.1.x's: `userPeer.chat(query, { session })`, the user's own view in the current session, no `target`. With `scope`, `userPeer.chat(query, { scope, reasoningLevel })`, not tied to the session. Runs on a second SDK client with a 120 s timeout and no retries. |
+| `honcho_search` | Workspace message search and a conclusion query in parallel. Conclusions are filtered to derived levels, `{ level: { in: ["deductive", "inductive", "contradiction"] } }` (`in`, because the endpoint 500s on `ne`). |
 
-Deferred: `get_context` (injection already puts it in the prompt), `get_briefing` (`/honcho` plus a fetch), and
-the config/list/delete tools (`/honcho`, not model vocabulary).
+The model decides when to call them. `honcho_remember` is gone: every message is captured, and the Deriver
+draws conclusions from them. The names keep the `honcho_` prefix because dsh's tool namespace is flat and shared
+with every other plugin.
 
-`observationMode` is not a one-line default — it rewires every call. Unified routes through the user peer with
-no target; directional routes through the AI peer with the user as target and changes which peer owns the
-conclusion scope (`claude-honcho/plugins/honcho/src/mcp/server.ts:1097-1103`). That routing lives in
-`src/honcho.ts` so it is expressed once.
-
-Tools are registered through `defineTool`, which handles strict JSON-Schema parameter shapes and the
-content-block `render` contract that raw `ToolDefinition` registration makes you hand-write. Note that
-`presentCall`/`presentResult` buy nothing in the shipped Web Client without a client-half plugin registering
-into the `tool.call.toolview` slot (`docs/cookbook/adding-a-tool.md`).
+Tools are registered through `defineTool`, which handles strict JSON-Schema parameter shapes (`scope` is a
+`oneOf` string or string array) and the content-block `render` contract that raw `ToolDefinition` registration
+makes you hand-write.
 
 ---
 
@@ -306,7 +254,7 @@ session whose turn is being served.
 
 The delete is defensive rather than a fix for an observed symptom: on dsh 0.1.5 it could not be provoked,
 because `request/header` is appended *before dispatch* and so lands ahead of every Honcho call made during
-that session's turn (VM, 2026-09-17, subagent on its own model with `injection.cadence.ttlSeconds: 0`).
+that session's turn (VM, 2026-09-17, subagent on its own model).
 
 Nothing reads these headers back, so a wrong value is invisible in normal operation. `/honcho` prints the
 identity as a `client` line for exactly that reason.
@@ -315,8 +263,7 @@ The header formatting comes from `@honcho-ai/harness-plugin-core` and is re-expo
 `src/telemetry.ts`, so the plugin has one telemetry import and every integration sends byte-identical values.
 Requires core **0.1.1 or newer**: 0.1.0 shipped raw TypeScript as its entry, which Node refuses to load from
 `node_modules` (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`) — a Node-hosted plugin cannot depend on it.
-Core also exports config resolution, which this plugin does not use yet; that swap belongs with deleting
-`core-shim.ts`.
+Config and credentials need 0.2.0.
 
 ---
 
@@ -324,20 +271,17 @@ Core also exports config resolution, which this plugin does not use yet; that sw
 
 ```
 src/index.ts       seam wiring, and nothing else
-src/core-shim.ts   config resolution + client factory — TEMPORARY, see below
-src/honcho.ts      SDK gateway; observationMode routing lives here
-src/memory.ts      fetch shaping: representation filter, priority assembly
-src/capture.ts     source filter, cursor, debounce, flush
+src/config.ts      hosts.<host> resolution, migration and credentials, through harness-plugin-core
+src/honcho.ts      SDK gateway: session creation with peers and scopes, uploads, card, chat, search
+src/memory.ts      directives and the session-start block
+src/capture.ts     source filter, chunking, cursor, debounce, flush
 src/redact.ts      ported from claude-honcho
-src/tools.ts       three tools
-src/commands.ts    /honcho, /honcho config, /honcho flush
+src/tools.ts       honcho_chat, honcho_search
+src/commands.ts    /honcho, /honcho config, /honcho flush, /honcho login, /honcho peer
 src/telemetry.ts   client identity headers: core's formatting, dsh's version and model sources
-src/git.ts         branch + repo root for session naming (core's job eventually)
+src/git.ts         repo and host scopes
+src/log.ts         stderr plus ~/.honcho/dsh/honcho.log, capped at 256 KB
 ```
-
-`core-shim.ts` is deliberately temporary. It stands in for the shared integration core's canonical config
-resolution and client factory; when that ships, the file is deleted and the same shape is imported from core.
-Everything else routes config through it so the swap is one import edit.
 
 ---
 

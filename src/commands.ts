@@ -2,17 +2,19 @@
  * `/honcho` — human commands, executed against the agent without creating a
  * model message.
  *
- * `last successful sync` is not decoration. Injection is fire-and-forget and a
- * failed fetch reuses the previous snapshot, so a Honcho outage otherwise looks
- * exactly like a working plugin. This is where that becomes visible.
+ * `last sync` is not decoration: capture is fire-and-forget, so a Honcho outage
+ * otherwise looks exactly like a working plugin. This is where it becomes visible.
  */
 
 import type { CommandResult } from "@deepseek-ai/dsh-commands/types";
+import { isCloud, pollForToken, readConfigFile, saveGrant, saveHost, suggestPeerName } from "@honcho-ai/harness-plugin-core";
 
-import { sessionUrl, unsupportedComponents, type ResolvedConfig } from "./core-shim.js";
+import { describeAuth, refreshCredential, requestDevice, sessionName, sessionUrl, type ResolvedConfig } from "./config.js";
+import { dshHonchoReader } from "./legacy.js";
 import { describeError } from "./errors.js";
 import { hostHeaderValue, pluginHeaderValue, type TelemetryIdentity } from "./telemetry.js";
 import type { Capture } from "./capture.js";
+import type { Log } from "./log.js";
 
 // dsh's registry rejects results without a `kind` discriminator.
 const ok = (text: string): CommandResult => ({ kind: "success", text });
@@ -21,30 +23,17 @@ const fail = (text: string): CommandResult => ({ kind: "error", text });
 export interface CommandDeps {
   /** A getter, not a value: capture is wired inside a `ctx.inject` on the
    *  `sessionQuery` seam, so it can appear or disappear after this command is
-   *  registered. */
+   *  registered. Undefined when there is no credential. */
   capture(): Capture | undefined;
-  sessionNameFor(cwd: string | undefined): string;
-  cwdOf(agent: unknown): string | undefined;
-  /** Timestamp of the last successful memory fetch, or undefined. */
-  lastFetchAt(): number | undefined;
-  /** Message from the last failed memory fetch, if the latest attempt failed. */
-  lastFetchError(): string | undefined;
-  injectionActive(): boolean;
-  /** True when a deployment or agent preset is suppressing runtime context. */
-  injectionSuppressed(): boolean;
-  /** Path the shared config file was read from. */
-  configFile(): string;
+  sessionOf(agent: unknown): { id?: string; cwd?: string };
+  /** Scopes the session joined, or would join. */
+  scopesFor(cwd: string | undefined): string[];
+  /** Timestamp of the last peer-card fetch, and its error if it failed. */
+  lastCardAt(): number | undefined;
+  lastCardError(): string | undefined;
   /** The identity every Honcho request is carrying right now. */
   telemetry(): TelemetryIdentity;
-}
-
-/** Capture can be configured on but not yet wired, so report the difference
- *  rather than showing "on" for something that is uploading nothing. */
-function captureStatus(config: ResolvedConfig, capture: Capture | undefined): string {
-  if (!config.capture.saveMessages) return "off (capture.saveMessages)";
-  if (!capture) return "unavailable — ctx.sessionQuery is not mounted";
-  const tools = config.capture.saveToolUse ? " +tools" : "";
-  return `on${tools} · ${capture.pending()} pending · last sync ${ago(capture.lastFlushedAt())}`;
+  log: Log;
 }
 
 function ago(at: number | undefined): string {
@@ -70,69 +59,122 @@ export interface CommandDefinition {
 }
 
 export function createCommand(config: ResolvedConfig, deps: CommandDeps): CommandDefinition {
+  /** One device sign-in at a time. */
+  let signingIn = false;
+
+  async function login(): Promise<CommandResult> {
+    if (!isCloud(config.baseUrl)) {
+      return fail(`Sign-in is for Honcho cloud. For ${config.baseUrl}, set apiKey in hosts.${config.host} of ${config.path}.`);
+    }
+    if (signingIn) return fail("A sign-in is already waiting for approval.");
+    let started;
+    try {
+      started = await requestDevice();
+    } catch (e) {
+      return fail(`Could not start sign-in: ${describeError(e)}`);
+    }
+    const { device, clientId } = started;
+    signingIn = true;
+    // The command returns now; the approval lands in the background, in this
+    // host's block only, and records `clientId` for its refreshes.
+    void pollForToken(device, { clientId })
+      .then(async (tokens) => {
+        await saveGrant(config.path, config.host, tokens);
+        const live = Boolean(deps.capture());
+        await refreshCredential(config);
+        deps.log(live ? "signed in to Honcho." : "signed in to Honcho. Restart dsh to turn memory on.");
+      })
+      .catch((e: unknown) => deps.log(`sign-in failed: ${describeError(e)}`))
+      .finally(() => {
+        signingIn = false;
+      });
+    return ok(
+      `Open ${device.verificationUriComplete} and confirm the code ${device.userCode}.\n` +
+        `The sign-in is saved to hosts.${config.host} when you approve it.`,
+    );
+  }
+
+  async function peer(name: string): Promise<CommandResult> {
+    if (!name) {
+      const suggested = suggestPeerName(readConfigFile(config.env), config.env);
+      const source = config.peerNameSet ? `hosts.${config.host}` : "$USER, not set";
+      return ok(
+        `peerName is "${config.peerName}" (${source}). Suggested: "${suggested}".\n` +
+          "Set it with `/honcho peer <name>`: the name Honcho knows you by, the same in every Honcho plugin.",
+      );
+    }
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) return fail("A peer name may only contain letters, numbers, `_` and `-`.");
+    try {
+      await saveHost(config.path, config.host, { peerName: name }, dshHonchoReader);
+    } catch (e) {
+      return fail(`Could not save: ${describeError(e)}`);
+    }
+    return ok(`Saved peerName "${name}" to hosts.${config.host}. Restart dsh to use it.`);
+  }
+
   return {
     name: "honcho",
-    description: "Honcho memory status. `config` shows resolved settings, `flush` syncs now.",
-    input: { hint: "config | flush" },
+    description: "Honcho memory status. `config` shows settings, `flush` syncs now, `login` signs in, `peer` sets your name.",
+    input: { hint: "config | flush | login | peer [name]" },
     async handler({ agent, rawInput }) {
-      const sub = (rawInput ?? "").trim().toLowerCase();
-      const cwd = deps.cwdOf(agent);
-      const name = deps.sessionNameFor(cwd);
+      const [sub = "", ...rest] = (rawInput ?? "").trim().split(/\s+/);
+      const { id, cwd } = deps.sessionOf(agent);
+      const name = id ? sessionName(id) : undefined;
+      const capture = deps.capture();
 
-      if (sub === "flush") {
-        const capture = deps.capture();
-        if (!capture) return ok("Capture is off — nothing to flush.");
-        try {
-          await capture.flushAll();
-          return ok(`Flushed to Honcho session \`${name}\`.`);
-        } catch (e) {
-          return fail(`Flush failed: ${describeError(e)}`);
+      switch (sub.toLowerCase()) {
+        case "login":
+          return login();
+        case "peer":
+          return peer(rest.join(" "));
+        case "flush":
+          if (!capture) return ok("Capture is off — nothing to flush.");
+          try {
+            await capture.flushAll();
+            return ok(name ? `Flushed to Honcho session \`${name}\`.` : "Flushed.");
+          } catch (e) {
+            return fail(`Flush failed: ${describeError(e)}`);
+          }
+        case "config": {
+          const { env: _env, apiKey, ...shown } = config;
+          const lines = [
+            `config file  ${config.path}`,
+            "",
+            JSON.stringify({ ...shown, apiKey: apiKey ? `${apiKey.slice(0, 7)}…` : "(unset)" }, null, 2),
+          ];
+          if (config.warnings.length) {
+            lines.push("", "config file problems (run `honcho doctor` to fix):", ...config.warnings.map((w) => `  ${w}`));
+          }
+          return ok(lines.join("\n"));
         }
+        case "":
+        case "status":
+          break;
+        default:
+          return fail(
+            `Unknown subcommand \`${sub}\`. Use \`/honcho\`, \`/honcho config\`, \`/honcho flush\`, \`/honcho login\` or \`/honcho peer\`.`,
+          );
       }
 
-      if (sub === "config") {
-        // Resolved values, not per-key provenance: tracking the source layer for
-        // every key roughly doubles the resolver, and the file path plus the
-        // resolution order in the docs answers the same question.
-        const redacted = { ...config, apiKey: config.apiKey ? `${config.apiKey.slice(0, 7)}…` : "(unset)" };
-        const ignored = unsupportedComponents(config.injection);
-        const lines = [
-          `config file  ${deps.configFile()}`,
-          "",
-          JSON.stringify(redacted, null, 2),
-        ];
-        if (ignored.length) {
-          lines.push("", "ignored injection components:");
-          for (const [name, reason] of ignored) lines.push(`  ${name} — ${reason}`);
-        }
-        return ok(lines.join("\n"));
-      }
-
-      if (sub && sub !== "status") {
-        return fail(`Unknown subcommand \`${sub}\`. Use \`/honcho\`, \`/honcho config\`, or \`/honcho flush\`.`);
-      }
-
-      const fetchError = deps.lastFetchError();
       const lines = [
-        `peer         ${config.peerName}`,
+        `peer         ${config.peerName}${config.peerNameSet ? "" : " (from $USER — set it with /honcho peer)"}`,
         `ai peer      ${config.aiPeer}`,
         `workspace    ${config.workspace}`,
-        `session      ${name}`,
+        `session      ${name ?? "(none)"}`,
+        `scopes       ${deps.scopesFor(cwd).join(", ") || "(none)"}`,
         `endpoint     ${config.baseUrl}`,
-        `observation  ${config.observationMode}`,
-        `strategy     ${config.sessionStrategy}`,
-        `capture      ${captureStatus(config, deps.capture())}`,
-        `injection    ${deps.injectionActive() ? "active" : "inactive"} · last fetch ${ago(deps.lastFetchAt())}`,
+        `auth         ${describeAuth(config)}`,
+        `capture      ${capture ? `on · ${capture.pending()} pending · last sync ${ago(capture.lastFlushedAt())}` : "off"}`,
+        `peer card    last fetch ${ago(deps.lastCardAt())}`,
         `client       ${clientIdentity(deps.telemetry())}`,
       ];
-      if (deps.injectionSuppressed()) {
-        lines.push("⚠ runtime context is suppressed by this composition — injected memory is not reaching the model");
-      }
-      if (fetchError) lines.push(`⚠ last fetch failed: ${fetchError}`);
-      const uploadError = deps.capture()?.lastError();
+      const cardError = deps.lastCardError();
+      if (cardError) lines.push(`⚠ last peer card fetch failed: ${cardError}`);
+      const uploadError = capture?.lastError();
       if (uploadError) lines.push(`⚠ last upload failed: ${uploadError}`);
-      if (!config.apiKey) lines.push("⚠ no API key — set HONCHO_API_KEY or auth.apiKey in ~/.honcho/config.json");
-      lines.push("", sessionUrl(config.workspace, name));
+      if (!config.apiKey) lines.push("⚠ not signed in — run `/honcho login`, or set HONCHO_API_KEY or apiKey in hosts.dsh");
+      if (config.warnings.length) lines.push("⚠ config file needs attention — run `honcho doctor`");
+      if (name) lines.push("", sessionUrl(config.workspace, name));
       return ok(lines.join("\n"));
     },
   };
