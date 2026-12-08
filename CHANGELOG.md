@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**Breaking: one config block, fixed behaviour (DEV-3300).** Settings live only in `hosts.dsh` (`apiKey` or `/honcho login`, `peerName`, `workspace`, `aiPeer`, `baseUrl`) via harness-plugin-core 0.2.0; startup moves older settings there and drops the rest.
+Each dsh session is its own Honcho session, scoped to its repo and host. The peer card is fetched once, at session start; the per-turn and refresh `session.context()` calls are gone. The background dialectic is unchanged: the same question at `low`, on the first step and every fifth, its answer added to the memory block.
+Long messages are split, not truncated, and tool summaries are gone. `honcho_remember` is removed. `honcho_chat` asks the same question as before by default (the user's own view, in this session); it also takes `scope`, `workspace` and `reasoning_level`.
+The upgrade keeps the key, server, workspace and peer 0.1.4 used, with a reader that matches how 0.1.4 read the file (a `${VAR}` key stays a reference). `HONCHO_CONFIG_DIR` is still read for this release, with a deprecation note; use `HONCHO_CONFIG_PATH`.
+A rejected request names each rejected field instead of just `HTTP 422` (#26).
+
 **Fixed.** The built-in redaction let most common secret formats reach Honcho verbatim: 13 of 16 tested
 (#14). Captured text now also has JSON and YAML secret fields (`"api_key": "…"`, `password: …`), private key
 blocks, JWTs, `Cookie` and `X-Api-Key` headers, `密码是 …` prose, Azure `AccountKey` strings, Slack webhook URLs,

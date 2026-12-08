@@ -1,9 +1,6 @@
 /**
- * Model-facing Honcho tools.
- *
- * Three, deliberately. claude-honcho registers eleven and the community
- * dsh plugin shipped twenty-five before cutting to four for context efficiency
- * — every schema costs tokens on every request.
+ * Model-facing Honcho tools: `honcho_chat` for recall, `honcho_search` for
+ * literal lookup. Every schema costs tokens on every request, so there are two.
  *
  * These go through `defineTool`, NOT a raw `ToolDefinition`. The two accept
  * different shapes: `defineTool` takes a per-property DSL that it compiles into
@@ -14,27 +11,21 @@
  */
 
 import { defineTool, type ToolDefinition, type ToolRunContext } from "@deepseek-ai/dsh-tools";
-import type { ResolvedConfig } from "./core-shim.js";
 import { describeError } from "./errors.js";
+import { REASONING_LEVELS, type ChatOptions, type ReasoningLevel } from "./honcho.js";
 import { escapeFence } from "./memory.js";
 
-/** Honcho SDK surface we depend on, narrowed to what these tools call. */
-export interface HonchoGateway {
-  /** Reasoned dialectic answer about a peer. Slow — 2–5 minutes is normal. */
-  chat(query: string, options: { targetPeerId?: string; sessionId?: string }): Promise<string>;
-  /** Full-text/semantic search over messages. */
+/** The Honcho calls these tools make. */
+export interface ToolGateway {
+  chat(query: string, options: ChatOptions): Promise<string>;
   searchMessages(query: string, limit: number): Promise<string[]>;
-  /** Semantic search over derived conclusions — the reasoned layer. */
   searchConclusions(query: string, limit: number): Promise<string[]>;
-  /** Persist a durable fact about the user. */
-  remember(content: string, sessionName: string): Promise<void>;
-  currentSessionName(cwd?: string, dshSessionId?: string): string;
 }
 
 /**
- * Canonical output for all three: one text field the renderer surfaces.
- * A fresh object per tool so each `defineTool` call infers its own arg type;
- * `additionalProperties` is required on an object value schema.
+ * Canonical output: one text field the renderer surfaces. A fresh object per
+ * tool so each `defineTool` call infers its own arg type; `additionalProperties`
+ * is required on an object value schema.
  */
 function textOutput() {
   return {
@@ -51,24 +42,82 @@ function textOutput() {
   } as const;
 }
 
-function sessionOf(exec: ToolRunContext): [cwd: string | undefined, id: string | undefined] {
-  const session = (exec.agent as { session?: { id?: string; header?: { cwd?: string } } } | undefined)?.session;
-  return [session?.header?.cwd, session?.id];
+/** The dsh session running a tool, if it has one. */
+function currentSession(exec: ToolRunContext | undefined): { dshSessionId: string; cwd: string | undefined } | undefined {
+  const session = (exec?.agent as { session?: { id?: string; header?: { cwd?: string } } } | undefined)?.session;
+  return session?.id ? { dshSessionId: session.id, cwd: session.header?.cwd } : undefined;
 }
 
-export function createTools(config: ResolvedConfig, honcho: HonchoGateway): ToolDefinition[] {
+/** One scope name or several, blanks dropped; undefined when none remain. */
+export function parseScope(value: unknown): string | string[] | undefined {
+  const names = (Array.isArray(value) ? value : [value])
+    .filter((v): v is string => typeof v === "string" && v.trim() !== "")
+    .map((v) => v.trim());
+  if (names.length === 0) return undefined;
+  return names.length === 1 ? names[0] : names;
+}
+
+export function createTools(honcho: ToolGateway): ToolDefinition[] {
   return [
+    defineTool({
+      name: "honcho_chat",
+      description:
+        "Ask Honcho a question and get a reasoned answer from memory. By default it answers about the user " +
+        "from everything Honcho knows about them. Pass `scope` to answer only from the sessions in one or more " +
+        "scopes (each dsh session is in a scope for its git repository and one for its machine). Pass " +
+        "`workspace: true` to ask about the whole workspace — every peer, not just the user. Slow: seconds at " +
+        "`low`, a minute or more at `max`.",
+      parameters: {
+        query: { type: "string", required: true, description: "Natural language question." },
+        scope: {
+          oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+          description: "Scope name, or several, to limit the answer to (e.g. a repository or machine name).",
+        },
+        workspace: {
+          type: "boolean",
+          description: "Ask across the whole workspace instead of about the user. Combine with `scope` to limit it.",
+        },
+        reasoning_level: {
+          type: "string",
+          enum: REASONING_LEVELS,
+          description:
+            "Reasoning budget. 'low' for simple lookups, 'medium' for general questions, 'high'/'max' for " +
+            "complex reasoning. Omit for Honcho's default.",
+        },
+      },
+      output: textOutput(),
+      async execute(args, exec) {
+        const query = args.query.trim();
+        if (!query) return { text: "Question was empty." };
+        const scope = parseScope(args.scope);
+        const workspace = args.workspace === true;
+        const reasoningLevel = REASONING_LEVELS.includes(args.reasoning_level as ReasoningLevel)
+          ? (args.reasoning_level as ReasoningLevel)
+          : undefined;
+        // With no scope or workspace, the question is the one 0.1.x asked: the
+        // user's own view, in this session, at Honcho's default reasoning.
+        const session = scope || workspace ? undefined : currentSession(exec);
+        try {
+          const answer = await honcho.chat(query, {
+            ...(scope ? { scope } : {}),
+            workspace,
+            ...(session ? { session } : {}),
+            ...(reasoningLevel ? { reasoningLevel } : {}),
+          });
+          return { text: escapeFence(answer.trim()) || "Honcho has nothing relevant on that yet." };
+        } catch (e) {
+          return { text: `Honcho could not answer: ${describeError(e)}` };
+        }
+      },
+    }),
+
     defineTool({
       name: "honcho_search",
       description:
-        "Search the user's Honcho memory across all past sessions. Returns both raw messages and derived " +
-        "conclusions. Use when you need history beyond what was already injected into context.",
+        "Search what was said in past sessions, and the conclusions Honcho derived about the user. Faster than " +
+        "`honcho_chat`; use it to find something specific rather than to ask a question of judgment.",
       parameters: {
-        query: {
-          type: "string",
-          required: true,
-          description: "The search query to find relevant information from past sessions.",
-        },
+        query: { type: "string", required: true, description: "What to search for." },
         limit: { type: "number", description: "Results per source (default 5, max 10)." },
       },
       output: textOutput(),
@@ -84,61 +133,6 @@ export function createTools(config: ResolvedConfig, honcho: HonchoGateway): Tool
         ]);
         const lines = [...messages, ...conclusions].map(escapeFence);
         return { text: lines.length ? lines.join("\n") : "No results in messages or conclusions." };
-      },
-    }),
-
-    defineTool({
-      name: "honcho_chat",
-      description:
-        "Ask Honcho a reasoned question about the user, answered over everything it has learned across all " +
-        "sessions. Use for questions of judgment or preference — how they like to work, what they would " +
-        "prefer — rather than for looking up something that was said.",
-      parameters: {
-        query: {
-          type: "string",
-          required: true,
-          description: "The question to ask about the user based on their history.",
-        },
-      },
-      output: textOutput(),
-      async execute(args, exec) {
-        const query = args.query.trim();
-        if (!query) return { text: "Question was empty." };
-        const sessionName = honcho.currentSessionName(...sessionOf(exec));
-        // observationMode decides who is asking about whom: unified queries the
-        // user peer directly; directional asks from the AI peer's perspective.
-        const targetPeerId = config.observationMode === "directional" ? config.peerName : undefined;
-        try {
-          const answer = await honcho.chat(query, { targetPeerId, sessionId: sessionName });
-          return { text: escapeFence(answer.trim()) || "Honcho has nothing relevant on that yet." };
-        } catch (e) {
-          return { text: `Honcho could not answer: ${describeError(e)}` };
-        }
-      },
-    }),
-
-    defineTool({
-      name: "honcho_remember",
-      description:
-        "Save a durable fact, preference, or decision about the user to Honcho so it survives into future " +
-        "sessions. Use when the user states something worth carrying forward, not for transient task detail.",
-      parameters: {
-        content: {
-          type: "string",
-          required: true,
-          description: "The information to remember about the user for future sessions.",
-        },
-      },
-      output: textOutput(),
-      async execute(args, exec) {
-        const content = args.content.trim();
-        if (!content) return { text: "Nothing to remember — `content` was empty." };
-        try {
-          await honcho.remember(content, honcho.currentSessionName(...sessionOf(exec)));
-          return { text: "Saved to Honcho memory." };
-        } catch (e) {
-          return { text: `Could not save to Honcho: ${describeError(e)}` };
-        }
       },
     }),
   ];

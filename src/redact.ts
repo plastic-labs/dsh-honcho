@@ -5,10 +5,9 @@
  * since grown the formats that port missed (see the second half of
  * DEFAULT_RULES). Regex-based, so novel secret formats still pass through, and
  * some common ones cannot be matched at all without redacting ordinary text (a
- * bare 40-character AWS secret looks like any hash). Users extend the defaults
- * via `capture.noisePatterns`.
+ * bare 40-character AWS secret looks like any hash).
  *
- * This runs on EVERY captured message, not only tool summaries. A coding
+ * This runs on EVERY captured message. A coding
  * harness has whatever is on screen in its buffer — pasted keys, .env contents,
  * customer data — and capture without scrubbing is an exfiltration path.
  */

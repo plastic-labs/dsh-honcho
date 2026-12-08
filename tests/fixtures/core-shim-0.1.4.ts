@@ -1,3 +1,4 @@
+// @ts-nocheck
 /**
  * Canonical `~/.honcho/config.json` resolution + Honcho client factory.
  *
@@ -18,7 +19,11 @@
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { readFileSync } from "node:fs";
-import { currentBranch, originRemote, repoRoot } from "./git.js";
+// Fixture: dsh-honcho 0.1.4's src/core-shim.ts, verbatim except this line. Only
+// its session naming used these, and the migration tests never call it.
+const currentBranch = (_cwd?: string): string | null => null;
+const originRemote = (_cwd?: string): string | null => null;
+const repoRoot = (_cwd?: string): string | null => null;
 
 export const HOST_DEFAULT = "dsh";
 

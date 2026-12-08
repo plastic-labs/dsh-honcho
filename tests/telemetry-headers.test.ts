@@ -50,7 +50,7 @@ const preStep = (fire: ReturnType<typeof stubContext>["fire"], id = "session-1")
 
 test("every request carries host, plugin, and the model that is answering", async () => {
   const configPath = join(mkdtempSync(join(tmpdir(), "dsh-honcho-telemetry-")), "config.json");
-  writeFileSync(configPath, JSON.stringify({ peerName: "abigail", auth: { apiKey: "test-key" } }));
+  writeFileSync(configPath, JSON.stringify({ hosts: { dsh: { peerName: "user", apiKey: "test-key" } } }));
 
   const sent: Headers[] = [];
   const realFetch = globalThis.fetch;
@@ -65,7 +65,7 @@ test("every request carries host, plugin, and the model that is answering", asyn
     const { ctx, fire, search } = stubContext();
     apply(ctx as never, { configPath });
 
-    // Turn 1: memory is fetched before any model has answered.
+    // Turn 1: the peer card is fetched before any model has answered.
     await preStep(fire);
     const beforeModel = sent.length;
     expect(beforeModel).toBeGreaterThan(0);

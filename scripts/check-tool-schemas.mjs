@@ -22,17 +22,14 @@ const stub = {
   chat: async () => "",
   searchMessages: async () => [],
   searchConclusions: async () => [],
-  remember: async () => {},
-  currentSessionName: () => "session",
 };
 
 const REQUIRED_ARG = {
   honcho_search: "query",
   honcho_chat: "query",
-  honcho_remember: "content",
 };
 
-const tools = createTools({ observationMode: "unified", peerName: "p" }, stub);
+const tools = createTools(stub);
 
 assert.deepEqual(
   tools.map((t) => t.name).sort(),
@@ -57,6 +54,15 @@ for (const tool of tools) {
     assert.ok(spec.description, `${tool.name}.${name}: every parameter needs a description`);
   }
 }
+
+// `scope` takes one name or several; a schema that loses the array branch would
+// make multi-scope recall impossible to express.
+const scope = tools.find((t) => t.name === "honcho_chat").parameters.properties.scope;
+assert.deepEqual(
+  scope.oneOf?.map((s) => s.type),
+  ["string", "array"],
+  "honcho_chat.scope must accept a string or an array of strings",
+);
 
 console.log(`tool schemas ok — ${tools.length} tools, all with passable arguments`);
 for (const tool of tools) {

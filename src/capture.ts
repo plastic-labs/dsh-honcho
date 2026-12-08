@@ -2,66 +2,29 @@
  * Turn capture.
  *
  * dsh already owns a durable, replayable session log, so this does NOT keep a
- * message queue. It keeps a CURSOR: an event count per Honcho session,
- * persisted to disk and advanced only after a successful upload. On each flush
- * we re-derive the unsent slice from `ctx.sessionQuery.readSession()`. Retry
+ * message queue. It keeps a CURSOR: an event count per dsh session, persisted
+ * to disk and advanced only after a successful upload. On each flush we
+ * re-derive the unsent slice from `ctx.sessionQuery.readSession()`. Retry
  * across network failure, crash durability, and torn-write tolerance all fall
  * out of that, with no queue format to own.
+ *
+ * What is sent: every user and assistant message, redacted, split into parts
+ * when long. Not sent: harness-injected text, slash commands, tool activity,
+ * and subagent sessions (the parent agent wrote those prompts, not the user).
  */
 
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import type { ResolvedConfig } from "./core-shim.js";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { describeError } from "./errors.js";
 import { redactSecrets } from "./redact.js";
 
 export interface CapturedMessage {
   role: "user" | "assistant";
   content: string;
-  peerId: string;
 }
 
-/**
- * Shell commands that read rather than change anything. A review or search turn
- * would otherwise flood memory with `ran: grep ...` lines that say nothing about
- * the user. Ported from codex-honcho's list.
- */
-const READ_ONLY_SHELL = [
-  "cd", "ls", "pwd", "echo", "cat", "head", "tail", "which", "type", "grep", "rg", "find", "fd",
-  "wc", "sed", "awk", "less", "more", "stat", "file", "tree", "du", "df", "env", "printf",
-  "sort", "uniq", "cut", "jq", "open", "true", "sleep", "date",
-  "git status", "git log", "git diff", "git show", "git branch",
-];
-
-const SHELL_TOOLS = new Set(["bash", "shell", "pwsh", "exec", "run_code"]);
-
-/**
- * One line describing a tool call, or "" when it carries no signal about the
- * user. Pure, so it is directly testable.
- */
-export function summarizeTool(name: string, args: Record<string, unknown>): string {
-  if (!name) return "";
-  // Recording that we queried memory is circular noise in the representation.
-  if (name.startsWith("honcho_")) return "";
-
-  if (SHELL_TOOLS.has(name.toLowerCase())) {
-    const raw = args.command ?? args.cmd ?? args.code;
-    const command = (Array.isArray(raw) ? raw.join(" ") : typeof raw === "string" ? raw : "").trim();
-    if (!command) return "";
-    if (READ_ONLY_SHELL.some((t) => command === t || command.startsWith(`${t} `))) return "";
-    return `ran: ${command.slice(0, 120)}`;
-  }
-
-  const path = args.path ?? args.file_path ?? args.filePath;
-  if (typeof path === "string" && path) {
-    const verb = /write|edit|create/i.test(name) ? "edited" : "read";
-    if (verb === "read") return "";
-    return `edited: ${path}`;
-  }
-
-  return `used ${name}`;
-}
+/** Longer messages are split into `[Part i/N]` messages of at most this many characters, never cut. */
+export const MAX_MESSAGE_CHARS = 24_000;
 
 /** Minimal shape of a durable session event we care about. */
 interface LogEvent {
@@ -102,21 +65,55 @@ export function isHarnessInjected(text: string): boolean {
 }
 
 /**
+ * A slash command (`/honcho`, `/compact`). dsh runs the commands it knows
+ * without a model message, but the headless profile sends the text to the model,
+ * and an unknown command reaches it too. A message that opens with an absolute
+ * path (`/tmp is full`) is text, so a name that exists at the filesystem root
+ * does not count.
+ */
+export function isSlashCommand(text: string): boolean {
+  const name = /^\/([\w:-]+)(?:\s|$)/.exec(text.trim())?.[1];
+  if (!name) return false;
+  return name.includes(":") || !existsSync(`/${name}`);
+}
+
+/**
+ * Split text longer than `max` into `[Part i/N]` chunks, preferring a newline,
+ * then a space, as the break. Nothing is dropped.
+ */
+export function chunkContent(content: string, max: number = MAX_MESSAGE_CHARS): string[] {
+  if (content.length <= max) return [content];
+  const chunks: string[] = [];
+  let remaining = content;
+  while (remaining.length > 0) {
+    if (remaining.length <= max) {
+      chunks.push(remaining);
+      break;
+    }
+    let split = remaining.lastIndexOf("\n", max);
+    if (split < max * 0.25) split = remaining.lastIndexOf(" ", max);
+    if (split < max * 0.25) split = max;
+    chunks.push(remaining.slice(0, split));
+    remaining = remaining.slice(split).trimStart();
+  }
+  return chunks.map((chunk, i) => `[Part ${i + 1}/${chunks.length}] ${chunk}`);
+}
+
+/**
  * Pure: durable events → messages worth sending.
  *
  * The `source.kind === "user"` check is the load-bearing line. dsh commits
  * runtime-context snapshots, `agent.inject()` context, and compaction summaries
  * as durable `user/message` events with `source.kind === "plugin"`
  * (`packages/core/agent-loop/src/runtime-context.ts:73`). Without this filter we
- * would upload Honcho's own injected memory back into Honcho every turn — a
- * closed loop that degrades the representation.
+ * would upload Honcho's own injected memory back into Honcho — a closed loop
+ * that degrades the representation.
  */
-export function selectMessages(events: readonly LogEvent[], config: ResolvedConfig): CapturedMessage[] {
+export function selectMessages(events: readonly LogEvent[]): CapturedMessage[] {
   const out: CapturedMessage[] = [];
-  // Token budgets converted at the usual ~4 chars/token; the API is chars.
-  const userCap = config.messageUpload.maxUserTokens * 4;
-  const assistantCap = config.messageUpload.maxAssistantTokens * 4;
-  const patterns = config.capture.noisePatterns;
+  const push = (role: CapturedMessage["role"], text: string) => {
+    for (const content of chunkContent(redactSecrets(text))) out.push({ role, content });
+  };
 
   for (const event of events) {
     if (!event?.data) continue;
@@ -125,38 +122,15 @@ export function selectMessages(events: readonly LogEvent[], config: ResolvedConf
       const message = event.data as { content?: unknown; source?: { kind?: string } };
       if (message.source?.kind !== "user") continue;
       const text = extractText(message.content);
-      if (!text.trim() || isHarnessInjected(text)) continue;
-      out.push({ role: "user", content: redactSecrets(text.slice(0, userCap), patterns), peerId: config.peerName });
+      if (!text.trim() || isHarnessInjected(text) || isSlashCommand(text)) continue;
+      push("user", text);
       continue;
     }
 
     if (event.type === "assistant/message") {
       const envelope = event.data as { message?: { content?: unknown } };
       const text = extractText(envelope.message?.content);
-      if (!text.trim()) continue;
-      out.push({ role: "assistant", content: redactSecrets(text.slice(0, assistantCap), patterns), peerId: config.aiPeer });
-      continue;
-    }
-
-    // Tool activity rides the same durable log, so it needs no second listener —
-    // just a wider selection when the user asks for it. `tool/call` carries the
-    // name and arguments; `tool/result` carries only the outcome.
-    if (event.type === "tool/call" && config.capture.saveToolUse) {
-      const call = event.data as { name?: string; arguments?: string };
-      let args: Record<string, unknown> = {};
-      try {
-        const parsed: unknown = JSON.parse(call.arguments ?? "{}");
-        if (parsed && typeof parsed === "object") args = parsed as Record<string, unknown>;
-      } catch {
-        // Malformed logged arguments still summarize as `used <name>`.
-      }
-      const summary = summarizeTool(call.name ?? "", args);
-      if (!summary) continue;
-      out.push({
-        role: "assistant",
-        content: redactSecrets(`[tool] ${summary}`.slice(0, assistantCap), patterns),
-        peerId: config.aiPeer,
-      });
+      if (text.trim()) push("assistant", text);
     }
   }
   return out;
@@ -164,37 +138,29 @@ export function selectMessages(events: readonly LogEvent[], config: ResolvedConf
 
 // ── cursor persistence ─────────────────────────────────────────────────────
 
-function cursorPath(): string {
-  const dir = process.env.HONCHO_CONFIG_DIR || join(homedir(), ".honcho");
-  return join(dir, "dsh", "cursors.json");
-}
-
 /**
- * Keyed by **dsh session id**, not Honcho session name.
- *
- * Many dsh sessions map to one Honcho session — every `dsh --profile headless`
- * invocation opens a new one, and so does each fresh chat in the same directory.
- * Their event logs are independent and each starts at zero, so a counter shared
- * across them compares run 2's event count against run 1's high-water mark and
- * silently skips the whole run. The dsh session id is the only key under which
- * "number of events already uploaded" means anything.
+ * Keyed by **dsh session id**. Each dsh session's event log is independent and
+ * starts at zero, so the dsh session id is the only key under which "number of
+ * events already uploaded" means anything.
  */
 interface CursorEntry {
   count: number;
   /** Epoch ms of the last write, for pruning. */
   at: number;
+  /** The Honcho session was created with its scopes. Scopes are attached once:
+   *  attaching them to a session that already has messages queues a backfill. */
+  scoped?: boolean;
 }
 
 type CursorFile = Record<string, CursorEntry>;
 
-/** Background flush delay. `writeFrequency: "sync"` bypasses it entirely, so
- *  this is an implementation constant rather than another config knob. */
+/** Background flush delay; `agent/turn-stopping` flushes at once. */
 const DEBOUNCE_MS = 3_000;
 
 /** Drop entries untouched for this long; a finished session never resumes. */
 const CURSOR_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
-export function readCursors(path = cursorPath()): CursorFile {
+export function readCursors(path: string): CursorFile {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
     if (!parsed || typeof parsed !== "object") return {};
@@ -213,14 +179,15 @@ export function readCursors(path = cursorPath()): CursorFile {
   }
 }
 
-export function readCursor(dshSessionId: string, path = cursorPath()): number {
+export function readCursor(dshSessionId: string, path: string): number {
   return readCursors(path)[dshSessionId]?.count ?? 0;
 }
 
-export function writeCursor(dshSessionId: string, count: number, path = cursorPath()): void {
+/** Synchronous read-modify-write, so two updates in one process cannot interleave. */
+function updateCursor(dshSessionId: string, path: string, patch: (entry: CursorEntry) => CursorEntry): void {
   try {
     const cursors = readCursors(path);
-    cursors[dshSessionId] = { count, at: Date.now() };
+    cursors[dshSessionId] = { ...patch(cursors[dshSessionId] ?? { count: 0, at: 0 }), at: Date.now() };
     const cutoff = Date.now() - CURSOR_TTL_MS;
     for (const [key, entry] of Object.entries(cursors)) {
       if (key !== dshSessionId && entry.at < cutoff) delete cursors[key];
@@ -233,15 +200,44 @@ export function writeCursor(dshSessionId: string, count: number, path = cursorPa
   }
 }
 
+export function writeCursor(dshSessionId: string, count: number, path: string): void {
+  updateCursor(dshSessionId, path, (entry) => ({ ...entry, count }));
+}
+
+export function isScoped(dshSessionId: string, path: string): boolean {
+  return readCursors(path)[dshSessionId]?.scoped === true;
+}
+
+export function markScoped(dshSessionId: string, path: string): void {
+  updateCursor(dshSessionId, path, (entry) => ({ ...entry, scoped: true }));
+}
+
 // ── the capture loop ───────────────────────────────────────────────────────
 
+/** The parts of dsh's session header capture reads. */
+export interface SessionHeaderLike {
+  cwd?: string;
+  /** `'subagent'` for a child session the parent agent drives. */
+  origin?: string;
+  delegationDepth?: number;
+}
+
+/** A subagent session: its "user" turns are the parent agent's prompts. */
+export function isSubagent(header: SessionHeaderLike | undefined): boolean {
+  return header?.origin === "subagent" || (header?.delegationDepth ?? 0) > 0;
+}
+
 export interface CaptureDeps {
-  /** `ctx.sessionQuery.readSession` — an abstract seam, so it may be absent. */
-  readSession(sessionId: string): Promise<{ session?: { cwd?: string }; events?: readonly LogEvent[] }>;
-  /** Resolve the Honcho session name for a dsh session. */
-  honchoSessionName(cwd: string | undefined, dshSessionId: string): string;
-  /** Upload. Must throw on failure so the cursor does not advance. */
-  upload(sessionName: string, messages: CapturedMessage[]): Promise<void>;
+  /** `ctx.sessionQuery.readSession`. */
+  readSession(sessionId: string): Promise<{
+    session?: SessionHeaderLike;
+    inheritedEventCount?: number;
+    events?: readonly LogEvent[];
+  }>;
+  /** Upload to this dsh session's Honcho session. Must throw on failure so the cursor does not advance. */
+  upload(dshSessionId: string, cwd: string | undefined, messages: CapturedMessage[]): Promise<void>;
+  /** The cursor file. */
+  cursorFile: string;
   onError?(message: string): void;
 }
 
@@ -261,7 +257,7 @@ export interface Capture {
   pending(): number;
 }
 
-export function createCapture(config: ResolvedConfig, deps: CaptureDeps): Capture {
+export function createCapture(deps: CaptureDeps): Capture {
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const inflight = new Map<string, Promise<void>>();
   const known = new Set<string>();
@@ -271,35 +267,38 @@ export function createCapture(config: ResolvedConfig, deps: CaptureDeps): Captur
   let failures = 0;
   let pendingCount = 0;
   let disposed = false;
+  /** Set when teardown starts: dsh 0.2.2 closes a session before plugin disposers run. */
+  let disposing = false;
 
   async function run(sessionId: string): Promise<void> {
-    if (disposed || !config.capture.saveMessages) return;
+    if (disposed) return;
 
-    const snapshot = await deps.readSession(sessionId);
+    let snapshot: Awaited<ReturnType<typeof deps.readSession>>;
+    try {
+      snapshot = await deps.readSession(sessionId);
+    } catch (e) {
+      // At teardown a session dsh already closed cannot be read. Its turns were
+      // flushed at `agent/turn-stopping`, so this is not a lost upload.
+      if (disposing) return;
+      throw e;
+    }
+    if (isSubagent(snapshot.session)) return;
     const events = snapshot.events ?? [];
-    // Where to send (shared across dsh sessions) vs. how much of THIS session's
-    // log has already gone (per dsh session). Conflating the two drops turns.
-    const name = deps.honchoSessionName(snapshot.session?.cwd, sessionId);
 
-    const sent = readCursor(sessionId);
+    // A fork's inherited prefix already went to its parent's Honcho session.
+    const sent = Math.max(readCursor(sessionId, deps.cursorFile), snapshot.inheritedEventCount ?? 0);
     if (events.length <= sent) return;
 
-    const slice = events.slice(sent);
-    const messages = selectMessages(slice, config);
+    const messages = selectMessages(events.slice(sent));
     pendingCount = messages.length;
 
-    if (messages.length === 0) {
-      // Nothing worth sending, but these events are accounted for.
-      writeCursor(sessionId, events.length);
-      pendingCount = 0;
-      return;
+    if (messages.length > 0) {
+      // Throws on failure → cursor stays put → the slice retries next flush.
+      await deps.upload(sessionId, snapshot.session?.cwd, messages);
+      lastFlushed = Date.now();
+      lastError = undefined;
     }
-
-    // Throws on failure → cursor stays put → the slice retries next flush.
-    await deps.upload(name, messages);
-    writeCursor(sessionId, events.length);
-    lastFlushed = Date.now();
-    lastError = undefined;
+    writeCursor(sessionId, events.length, deps.cursorFile);
     pendingCount = 0;
   }
 
@@ -333,7 +332,7 @@ export function createCapture(config: ResolvedConfig, deps: CaptureDeps): Captur
         setTimeout(() => {
           timers.delete(sessionId);
           void guarded(sessionId);
-        }, config.capture.writeFrequency === "sync" ? 0 : DEBOUNCE_MS),
+        }, DEBOUNCE_MS),
       );
     },
     flush(sessionId) {
@@ -354,6 +353,7 @@ export function createCapture(config: ResolvedConfig, deps: CaptureDeps): Captur
       // Order matters: stop new debounced work, drain what is outstanding, and
       // only then latch `disposed` — latching first would make every drained
       // run return early and silently drop the final turn.
+      disposing = true;
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
       // Already reported via onError; teardown must not throw.
