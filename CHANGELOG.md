@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-09
 
 **Breaking: one config block, fixed behaviour (DEV-3300).** Settings live only in `hosts.dsh` (`apiKey` or `/honcho login`, `peerName`, `workspace`, `aiPeer`, `baseUrl`) via harness-plugin-core 0.2.0; startup moves older settings there and drops the rest.
 Each dsh session is its own Honcho session, scoped to its repo and host. The peer card is fetched once, at session start; the per-turn and refresh `session.context()` calls are gone. The background dialectic is unchanged: the same question at `low`, on the first step and every fifth, its answer added to the memory block.
