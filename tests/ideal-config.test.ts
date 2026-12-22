@@ -1,6 +1,6 @@
 /**
  * The plugin against a recorded fake Honcho, for the paths an e2e run can't
- * trigger cheaply: a subagent session (never injected or captured) and a
+ * trigger cheaply: a subagent session (captured and tagged, never injected) and a
  * background dialectic that outlasts the first step's budget. Ordinary turns
  * (card once, no context(), capture, recall) are left to the e2e suite.
  */
@@ -79,28 +79,76 @@ function stubContext(log: Map<string, { session: object; events: object[] }>) {
   return { ctx, fire, call, contexts };
 }
 
-const userMessage = (text: string, kind = "user") => ({
+const userMessage = (text: string, source: object = { kind: "user" }) => ({
   type: "user/message",
-  data: { content: [{ type: "text", text }], source: { kind } },
+  data: { content: [{ type: "text", text }], source },
+});
+const agentMessage = (text: string, senderSessionId: string) =>
+  userMessage(text, { kind: "agent-message", form: "relay", senderSessionId });
+const reply = (text: string) => ({
+  type: "assistant/message",
+  data: { turn: 1, step: 1, message: { content: [{ type: "text", text }] } },
 });
 
-test("a subagent session is neither injected into nor captured", async () => {
+/** Run one turn of a session with this header and log; returns the requests and memory blocks it caused. */
+async function runTurn(id: string, header: object, events: object[]) {
   const configPath = join(mkdtempSync(join(tmpdir(), "dsh-honcho-sub-")), "config.json");
   writeFileSync(configPath, JSON.stringify({ hosts: { dsh: { apiKey: "test-key", peerName: "user" } } }));
+  process.env.HONCHO_CONFIG_PATH = configPath;
   const honcho = fakeHoncho([]);
-  const log = new Map<string, { session: object; events: object[] }>();
   try {
-    const { ctx, fire } = stubContext(log);
+    const { ctx, fire, contexts } = stubContext(new Map([[id, { session: header, events }]]));
     apply(ctx as never, { configPath });
-    const header = { cwd: "/tmp", origin: "subagent", delegationDepth: 1 };
-    const agent = { session: { id: "session-9", header } };
-    log.set("session-9", { session: header, events: [userMessage("Summarize src/ for the parent agent.")] });
-    await fire("agent/pre-step", { agent, messages: [], step: 1 }, async () => ({ kind: "enter", messages: [] }));
+    const agent = { session: { id, header } };
+    const entered = { kind: "enter", messages: [userMessage("hi").data] };
+    const [decision] = await fire("agent/pre-step", { agent, messages: [], step: 1 }, async () => entered);
     await fire("agent/turn-stopping", { agent });
-    expect(honcho.sent).toEqual([]);
+    const uploads = honcho.sent.filter((r) => r.path.endsWith("/messages"));
+    return { sent: honcho.sent, uploads, contexts, injected: decision !== entered };
   } finally {
     honcho.restore();
   }
+}
+
+test("a subagent session is captured with subagent metadata and is not injected into", async () => {
+  const header = { cwd: "/tmp", origin: "subagent", delegationDepth: 1, parentSession: "session-1" };
+  const { sent, uploads, contexts, injected } = await runTurn("session-9", header, [
+    agentMessage("Agent lead sent a message: Summarize src/.", "session-1"),
+    agentMessage("A result from this subagent's own child.", "session-10"),
+    userMessage("session-10 settled", { kind: "subagent-settled" }),
+    reply("src/ holds the plugin."),
+  ]);
+  expect(uploads).toHaveLength(1);
+  expect(uploads[0]!.path).toContain("/sessions/session-9/");
+  const messages = uploads[0]!.body.messages.map((m: any) => [m.peer_id, m.content, m.metadata]);
+  expect(messages).toEqual([
+    [
+      "user",
+      "Agent lead sent a message: Summarize src/.",
+      { subagent: true, parent_session_id: "session-1", handoff: true },
+    ],
+    ["dsh", "src/ holds the plugin.", { subagent: true, parent_session_id: "session-1" }],
+  ]);
+  expect(contexts).toEqual([]);
+  expect(injected).toBe(false);
+  expect(sent.some((r) => r.path.endsWith("/chat") || r.path.endsWith("/card"))).toBe(false);
+});
+
+test.each([
+  ["normal", { cwd: "/tmp", delegationDepth: 0 }],
+  ["side", { cwd: "/tmp", origin: "side", parentSession: "session-1", delegationDepth: 0 }],
+])("a %s session's messages carry no metadata", async (kind, header) => {
+  const { uploads } = await runTurn(`session-${kind}`, header, [
+    userMessage("What is in src/?"),
+    agentMessage("A subagent's result.", "session-1"),
+    reply("The plugin."),
+  ]);
+  const messages = uploads.flatMap((r) => r.body.messages);
+  expect(messages.map((m: any) => [m.peer_id, m.content])).toEqual([
+    ["user", "What is in src/?"],
+    ["dsh", "The plugin."],
+  ]);
+  for (const message of messages) expect(message.metadata).toBeUndefined();
 });
 
 test("a dialectic that outlasts the first step's budget lands on a later request without another fetch", async () => {

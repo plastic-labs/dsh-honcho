@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+**Subagent sessions are saved and labelled.** They were skipped, so the parent agent's instructions to a subagent and
+the subagent's replies never reached Honcho. Each subagent session is now its own Honcho session. Its messages carry
+`subagent: true` and `parent_session_id` in their metadata, and the parent's instructions, saved on the user peer,
+also carry `handoff: true`. Other sessions' messages are unchanged, and subagents still get no memory injected.
+
 ## 0.2.0 — 2026-12-09
 
 **Breaking: one config block, fixed behaviour (DEV-3300).** Settings live only in `hosts.dsh` (`apiKey` or `/honcho login`, `peerName`, `workspace`, `aiPeer`, `baseUrl`) via harness-plugin-core 0.2.0; startup moves older settings there and drops the rest.

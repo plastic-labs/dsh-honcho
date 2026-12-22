@@ -49,6 +49,30 @@ describe("selectMessages", () => {
     expect(selectMessages([{ type: "turn/start", data: {} }, userEvent("   ")])).toHaveLength(0);
   });
 
+  test("every part of a long subagent hand-off keeps the metadata", () => {
+    const handoff = {
+      type: "user/message",
+      data: {
+        content: [{ type: "text", text: "x".repeat(30_000) }],
+        source: { kind: "agent-message", form: "relay", senderSessionId: "session-1" },
+      },
+    };
+    const parts = selectMessages([handoff], { origin: "subagent", parentSession: "session-1" });
+    expect(parts).toHaveLength(2);
+    for (const part of parts) {
+      expect(part.role).toBe("user");
+      expect(part.metadata).toEqual({ subagent: true, parent_session_id: "session-1", handoff: true });
+    }
+  });
+
+  test("a subagent header without a parent omits parent_session_id and keeps no agent message", () => {
+    const unknown = {
+      type: "user/message",
+      data: { content: [{ type: "text", text: "who sent this?" }], source: { kind: "agent-message" } },
+    };
+    const selected = selectMessages([unknown, userEvent("hello")], { delegationDepth: 1 });
+    expect(selected).toEqual([{ role: "user", content: "hello", metadata: { subagent: true } }]);
+  });
 });
 
 describe("cursors", () => {

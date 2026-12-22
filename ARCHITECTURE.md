@@ -122,7 +122,8 @@ dsh commits runtime-context snapshots, `agent.inject()` context, and compaction 
 (`packages/core/agent-loop/src/runtime-context.ts:73`). A naive `user/message` subscription therefore **uploads
 Honcho's own injected memory back into Honcho**, a closed loop that degrades the representation every turn.
 
-Capture filters on `source.kind === "user"` (`packages/llm/llm/src/message.ts:102-107`), then additionally
+Capture filters on `source.kind === "user"` (`packages/llm/llm/src/message.ts:102-107`), plus the parent's
+hand-off in a subagent session (see Subagents), then additionally
 drops harness-injected prompts — system reminders, task notifications, command envelopes — or every wake-up
 lands in memory as something the user said. Slash commands are dropped too: dsh runs the commands it knows
 without a model message, but the headless profile and an unknown command send the text to the model. A message
@@ -165,8 +166,15 @@ AWS secret is not matched: it is indistinguishable from a git hash or any other 
 
 Global `session/event` listeners see subagent sessions too; scope filtering narrows only agent-scoped listeners
 (`packages/core/session/src/index.ts:74`). A subagent session (`header.origin === "subagent"` or a
-`delegationDepth` above zero) is neither captured nor injected into: its "user" turns are the parent agent's
-prompts, not the user's. dsh has no cron or heartbeat runs; if it grows them, they belong in the same skip.
+`delegationDepth` above zero) is captured into its own Honcho session but never injected into.
+
+Its "user" turns are the parent agent's prompts, not the user's. They arrive as `user/message` events with
+`source.kind === "agent-message"` and the parent's id in `source.senderSessionId`. Peers are the same as in any
+session (user turns on the user peer, replies on the AI peer), so metadata tells them apart: every message has
+`subagent: true` and `parent_session_id` (`header.parentSession`, also the parent's Honcho session name), and the
+parent's prompts also have `handoff: true`. Agent messages from anyone else, such as a child's result relayed to
+its parent, and `subagent-settled` notices are not saved. `parentSession` alone does not mark a subagent: side
+and rewind sessions set it too, and their messages get no metadata.
 
 ---
 
