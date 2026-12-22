@@ -39,11 +39,15 @@ is fetched or added on later turns.
 
 **Saves every message.** User and assistant messages go to Honcho in the background and are flushed at turn
 boundaries, before compaction, and on shutdown. Each dsh session gets its own Honcho session, named after the
-dsh session id. Slash commands, harness-injected text, subagent sessions and tool activity are not saved. A
+dsh session id. Slash commands, harness-injected text and tool activity are not saved. A
 message longer than 24,000 characters is split into `[Part i/N]` messages, never cut. Common secret formats are
 redacted first (API keys and tokens, `password:`/`secret:` fields, private keys, JWTs, cookies, connection
 strings, credential URLs). This is regex matching, so it is best-effort: an unusual format, or a bare
 high-entropy string with no label, can still get through.
+
+**Labels subagent sessions.** A subagent's session is saved as its own Honcho session. Every message in it has
+`subagent: true` and `parent_session_id` in its metadata, and the parent agent's instructions, saved under your
+peer, also have `handoff: true`, so you can tell them from what you typed. Subagents get no memory injected.
 
 **Scopes each session to its repo and machine.** A new session joins two Honcho scopes: its git repository
 (worktrees share the repository's scope; outside git, the directory name) and the machine's short hostname.

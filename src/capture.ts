@@ -9,8 +9,9 @@
  * out of that, with no queue format to own.
  *
  * What is sent: every user and assistant message, redacted, split into parts
- * when long. Not sent: harness-injected text, slash commands, tool activity,
- * and subagent sessions (the parent agent wrote those prompts, not the user).
+ * when long. A subagent session is sent too, tagged in metadata, with the parent
+ * agent's prompts kept as its user turns. Not sent: harness-injected text, slash
+ * commands and tool activity.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -21,6 +22,17 @@ import { redactSecrets } from "./redact.js";
 export interface CapturedMessage {
   role: "user" | "assistant";
   content: string;
+  /** Only on messages from a subagent session. */
+  metadata?: SubagentMetadata;
+}
+
+/** Marks a subagent session's messages. The same keys as the other Honcho plugins. */
+export interface SubagentMetadata extends Record<string, unknown> {
+  subagent: true;
+  /** The parent's dsh session id, which is also its Honcho session's name. */
+  parent_session_id?: string;
+  /** The parent agent wrote this user turn, not the user. */
+  handoff?: true;
 }
 
 /** Longer messages are split into `[Part i/N]` messages of at most this many characters, never cut. */
@@ -109,22 +121,34 @@ export function chunkContent(content: string, max: number = MAX_MESSAGE_CHARS): 
  * (`packages/core/agent-loop/src/runtime-context.ts:73`). Without this filter we
  * would upload Honcho's own injected memory back into Honcho — a closed loop
  * that degrades the representation.
+ *
+ * The one other source kept is the parent agent's message to its subagent, which
+ * is that session's user turn. Relays from any other agent stay out.
  */
-export function selectMessages(events: readonly LogEvent[]): CapturedMessage[] {
+export function selectMessages(events: readonly LogEvent[], header?: SessionHeaderLike): CapturedMessage[] {
+  const parent = header?.parentSession;
+  const tag: SubagentMetadata | undefined = isSubagent(header)
+    ? { subagent: true, ...(parent ? { parent_session_id: parent } : {}) }
+    : undefined;
+
   const out: CapturedMessage[] = [];
-  const push = (role: CapturedMessage["role"], text: string) => {
-    for (const content of chunkContent(redactSecrets(text))) out.push({ role, content });
+  const push = (role: CapturedMessage["role"], text: string, metadata = tag) => {
+    for (const content of chunkContent(redactSecrets(text))) {
+      out.push({ role, content, ...(metadata ? { metadata } : {}) });
+    }
   };
 
   for (const event of events) {
     if (!event?.data) continue;
 
     if (event.type === "user/message") {
-      const message = event.data as { content?: unknown; source?: { kind?: string } };
-      if (message.source?.kind !== "user") continue;
+      const message = event.data as { content?: unknown; source?: { kind?: string; senderSessionId?: string } };
+      const { kind, senderSessionId } = message.source ?? {};
+      const handoff = !!tag && !!parent && kind === "agent-message" && senderSessionId === parent;
+      if (kind !== "user" && !handoff) continue;
       const text = extractText(message.content);
       if (!text.trim() || isHarnessInjected(text) || isSlashCommand(text)) continue;
-      push("user", text);
+      push("user", text, handoff ? { ...tag, handoff: true } : tag);
       continue;
     }
 
@@ -220,6 +244,8 @@ export interface SessionHeaderLike {
   cwd?: string;
   /** `'subagent'` for a child session the parent agent drives. */
   origin?: string;
+  /** The creating session's id. Side and rewind sessions have one too, so it does not mark a subagent. */
+  parentSession?: string;
   delegationDepth?: number;
 }
 
@@ -283,14 +309,13 @@ export function createCapture(deps: CaptureDeps): Capture {
       if (disposing) return;
       throw e;
     }
-    if (isSubagent(snapshot.session)) return;
     const events = snapshot.events ?? [];
 
     // A fork's inherited prefix already went to its parent's Honcho session.
     const sent = Math.max(readCursor(sessionId, deps.cursorFile), snapshot.inheritedEventCount ?? 0);
     if (events.length <= sent) return;
 
-    const messages = selectMessages(events.slice(sent));
+    const messages = selectMessages(events.slice(sent), snapshot.session);
     pendingCount = messages.length;
 
     if (messages.length > 0) {

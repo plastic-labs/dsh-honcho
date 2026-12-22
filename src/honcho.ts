@@ -206,6 +206,7 @@ export function createGateway(
       const built = messages.map((m) => ({
         peerId: m.role === "user" ? config.peerName : config.aiPeer,
         content: m.content,
+        ...(m.metadata ? { metadata: m.metadata } : {}),
       }));
       await withClients(async () => {
         for (let i = 0; i < built.length; i += BATCH_LIMIT) {
