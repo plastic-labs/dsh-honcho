@@ -263,14 +263,23 @@ test("out of credits pauses capture, and the next upload that works sends what w
     },
     cursorFile: tmpCursors(),
   });
+  const noop = () => undefined;
+  const command = createCommand({ peerName: "p", aiPeer: "dsh", host: "dsh", apiKey: "k", warnings: [], env: {} } as unknown as ResolvedConfig, {
+    capture: () => capture, sessionOf: () => ({}), scopesFor: () => [], lastCardAt: noop, lastCardError: noop,
+    telemetry: () => telemetryIdentity(), log: noop,
+  });
+  const warnings = async () => ((await command.handler({ agent: {}, rawInput: "" })) as { text: string }).text.split("\n").filter((line) => line.startsWith("⚠"));
+
   await capture.flush("session-5");
   expect(capture.paused()).toBe("Insufficient credits. LINK");
   // Honcho's message is already the detail: it isn't said twice.
   expect(capture.lastError()).toBe("Payment required: Insufficient credits. LINK");
+  expect(await warnings()).toEqual(["⚠ memory is paused: Insufficient credits. LINK"]);
 
+  // Another failure doesn't end the pause, and isn't hidden by it.
   failure = new Error("timed out");
   await capture.flush("session-5");
-  expect(capture.paused()).toBe("Insufficient credits. LINK");
+  expect(await warnings()).toEqual(["⚠ memory is paused: Insufficient credits. LINK", "⚠ last upload failed: timed out"]);
 
   failure = undefined;
   await capture.flush("session-5");

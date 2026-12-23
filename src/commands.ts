@@ -173,7 +173,8 @@ export function createCommand(config: ResolvedConfig, deps: CommandDeps): Comman
       const uploadError = capture?.lastError();
       const paused = capture?.paused();
       if (paused) lines.push(`⚠ memory is paused: ${paused}`);
-      else if (uploadError) lines.push(`⚠ last upload failed: ${uploadError}`);
+      // A refused upload is already told by the line above; any other failure is not.
+      if (uploadError && !(paused && uploadError.includes(paused))) lines.push(`⚠ last upload failed: ${uploadError}`);
       if (!config.apiKey) lines.push("⚠ not signed in — run `/honcho login`, or set HONCHO_API_KEY or apiKey in hosts.dsh");
       if (config.warnings.length) lines.push("⚠ config file needs attention — run `honcho doctor`");
       if (name) lines.push("", sessionUrl(config.workspace, name));
