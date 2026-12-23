@@ -253,12 +253,12 @@ test("a session dsh closed before teardown is not reported as a failed upload", 
 
 test("out of credits pauses capture, and the next upload that works sends what was kept", async () => {
   const { HonchoError } = await import("@honcho-ai/sdk");
-  let refused = true;
+  let failure: Error | undefined = new HonchoError("Payment required: Insufficient credits. LINK", 402, { body: { detail: "Payment required: Insufficient credits. LINK" } });
   const uploads: unknown[][] = [];
   const capture = createCapture({
     readSession: oneUserMessage,
     upload: async (_id, _cwd, messages) => {
-      if (refused) throw new HonchoError("Payment required: Insufficient credits. LINK", 402, { body: { detail: "Payment required: Insufficient credits. LINK" } });
+      if (failure) throw failure;
       uploads.push(messages);
     },
     cursorFile: tmpCursors(),
@@ -268,7 +268,11 @@ test("out of credits pauses capture, and the next upload that works sends what w
   // Honcho's message is already the detail: it isn't said twice.
   expect(capture.lastError()).toBe("Payment required: Insufficient credits. LINK");
 
-  refused = false;
+  failure = new Error("timed out");
+  await capture.flush("session-5");
+  expect(capture.paused()).toBe("Insufficient credits. LINK");
+
+  failure = undefined;
   await capture.flush("session-5");
   expect(capture.paused()).toBeUndefined();
   expect(uploads).toHaveLength(1);

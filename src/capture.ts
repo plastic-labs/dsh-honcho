@@ -342,7 +342,8 @@ export function createCapture(deps: CaptureDeps): Capture {
       .then(() => run(sessionId))
       .catch((e: unknown) => {
         lastError = describeError(e);
-        paused = outOfCredits(e);
+        // Only a finished upload ends a pause, not some other failure.
+        paused = outOfCredits(e) ?? paused;
         failures += 1;
         deps.onError?.(lastError);
       })
