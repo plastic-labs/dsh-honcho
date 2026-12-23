@@ -51,6 +51,7 @@ import { createCommand } from "./commands.js";
 import { describeError } from "./errors.js";
 import { sessionScopes } from "./git.js";
 import { createLog } from "./log.js";
+import { pauseNotice } from "./pause.js";
 
 export const name = "honcho";
 
@@ -435,6 +436,22 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
     { prepend: true },
   );
+
+  // ── out of credits ───────────────────────────────────────────────────────
+
+  // dsh session id → the reason its chat was told uploads are paused.
+  const told = new Map<string, string>();
+
+  ctx.on("agent/pre-step", async (payload: { agent: AgentLike }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision> => {
+    const decision = await next();
+    const session = payload.agent.session;
+    if (!session?.id || isSubagent(session.header) || decision.kind !== "enter" || decision.messages.length === 0) return decision;
+    const reason = capture?.paused();
+    if (reason === told.get(session.id)) return decision;
+    if (reason) told.set(session.id, reason);
+    else told.delete(session.id);
+    return { ...decision, messages: [...decision.messages, pauseNotice(reason)] };
+  });
 
   // ── tools ────────────────────────────────────────────────────────────────
 

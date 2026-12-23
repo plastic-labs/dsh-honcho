@@ -15,7 +15,7 @@ import { inspect } from "node:util";
 export function describeError(error: unknown): string {
   if (error instanceof Error) {
     const detail = describeDetail((error as { body?: { detail?: unknown } }).body?.detail);
-    return detail ? `${error.message}: ${detail}` : error.message;
+    return detail && detail !== error.message ? `${error.message}: ${detail}` : error.message;
   }
   if (typeof error === "string") return error;
   try {

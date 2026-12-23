@@ -17,6 +17,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { describeError } from "./errors.js";
+import { outOfCredits } from "./pause.js";
 import { redactSecrets } from "./redact.js";
 
 export interface CapturedMessage {
@@ -281,6 +282,8 @@ export interface Capture {
   lastFlushedAt(): number | undefined;
   /** Last upload error; cleared on the next success. */
   lastError(): string | undefined;
+  /** Why uploads are paused, in Honcho's words, when the account is out of credits. */
+  paused(): string | undefined;
   pending(): number;
 }
 
@@ -290,6 +293,7 @@ export function createCapture(deps: CaptureDeps): Capture {
   const known = new Set<string>();
   let lastFlushed: number | undefined;
   let lastError: string | undefined;
+  let paused: string | undefined;
   /** Monotonic, so `flushAll` can tell whether this call failed. */
   let failures = 0;
   let pendingCount = 0;
@@ -323,6 +327,7 @@ export function createCapture(deps: CaptureDeps): Capture {
       await deps.upload(sessionId, snapshot.session?.cwd, messages);
       lastFlushed = Date.now();
       lastError = undefined;
+      paused = undefined;
     }
     writeCursor(sessionId, events.length, deps.cursorFile);
     pendingCount = 0;
@@ -337,6 +342,8 @@ export function createCapture(deps: CaptureDeps): Capture {
       .then(() => run(sessionId))
       .catch((e: unknown) => {
         lastError = describeError(e);
+        // Only a finished upload ends a pause, not some other failure.
+        paused = outOfCredits(e) ?? paused;
         failures += 1;
         deps.onError?.(lastError);
       })
@@ -389,6 +396,7 @@ export function createCapture(deps: CaptureDeps): Capture {
     },
     lastFlushedAt: () => lastFlushed,
     lastError: () => lastError,
+    paused: () => paused,
     pending: () => pendingCount,
   };
 }
