@@ -35,6 +35,7 @@ Each behavior is a listener on one documented seam.
 |---|---|---|---|
 | Directives | `ctx.systemPrompt.section` | — | Static; sits in the cached prompt prefix. |
 | Peer card, once per session | `agent/pre-step` | waterfall | Awaited, bounded. The only seam that runs before the first model request. Skipped on later turns, on resume, and for subagents. |
+| Out-of-credits notice | `agent/pre-step` | waterfall | One message to the model when uploads pause (402) and one when they are back, asking it to tell the user. Skipped for subagents. |
 | Background dialectic | `agent/pre-step` | waterfall | On the 1st step of a session and every 5th. Awaited on the first step only, inside the same bound; never on later steps. Skipped for subagents. |
 | Capture user turns | `session/event` → `user/message` | emit | Filtered on `source.kind`, harness-injected text and slash commands — see below. |
 | Capture assistant turns | `session/event` → `assistant/message` | emit | Envelope is `{ turn, step, message }`. |

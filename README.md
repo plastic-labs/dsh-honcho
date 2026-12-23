@@ -45,6 +45,9 @@ redacted first (API keys and tokens, `password:`/`secret:` fields, private keys,
 strings, credential URLs). This is regex matching, so it is best-effort: an unusual format, or a bare
 high-entropy string with no label, can still get through.
 
+**Says when it is paused.** If your Honcho account runs out of credits, the agent tells you once, with the billing
+link, and again when memory is back. The chat's messages are kept and sent then.
+
 **Labels subagent sessions.** A subagent's session is saved as its own Honcho session. Every message in it has
 `subagent: true` and `parent_session_id` in its metadata, and the parent agent's instructions, saved under your
 peer, also have `handoff: true`, so you can tell them from what you typed. Subagents get no memory injected.

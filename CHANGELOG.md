@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+**The agent says when the Honcho account is out of credits.** It tells you once in each chat when memory pauses, with
+Honcho's reason and the billing link, and once when it is saving again. `/honcho` shows the reason too. Messages from
+the pause are kept and go up with the chat's next message after credits are back, as before.
+
+**Fixed.** An error whose message is already Honcho's detail no longer says it twice.
+
 ## 0.2.1
 
 **Subagent sessions are saved and labelled.** They were skipped, so the parent agent's instructions to a subagent and
